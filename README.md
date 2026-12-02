@@ -251,10 +251,10 @@ llama-server's.
 | API | Paths | Handled |
 | --- | --- | --- |
 | OpenAI chat | `/v1/chat/completions`, `/chat/completions` | scheduled |
-| OpenAI completions | `/v1/completions`, `/completions` | scheduled |
+| OpenAI completions | `/v1/completions` | scheduled |
 | OpenAI responses | `/v1/responses`, `/responses` | scheduled |
 | Anthropic messages | `/v1/messages` | scheduled |
-| llama.cpp completion and infill | `/completion`, `/infill` | scheduled |
+| llama.cpp completion and infill | `/completion`, `/completions`, `/infill` | scheduled |
 | Embeddings | `/v1/embeddings`, `/embeddings`, `/embedding` | scheduled |
 | Reranking | `/v1/rerank`, `/rerank`, `/v1/reranking`, `/reranking` | scheduled |
 | Slot actions | `POST /slots/{id}?action=...` | refused with 403: the gate manages slots |
@@ -287,7 +287,7 @@ outgrow its reservation. Ask for what you need: a request with `max_tokens:
 | API key required and missing or unknown | `401` |
 
 Every refusal carries an `x-gate-rejected-reason` header: `too_large`,
-`timeout`, `queue_full`, `unavailable`, or `shutting_down`. Error bodies use
+`timeout`, `queue_full`, `unavailable`, `busy`, or `shutting_down`. Error bodies use
 OpenAI's shape: `{"error": {"message", "type", "code"}}`. Once a waiting
 stream has started, a later refusal arrives in the stream as an SSE `error`
 event instead, the way llama.cpp reports errors mid-stream. Every request also
@@ -324,11 +324,13 @@ Durations take `ms`, `s`, `m`, `h`, or `d` (`"30s"`, `"10m"`); sizes take
 ### Reloading
 
 `kill -HUP <pid>` (or `docker kill -s HUP <container>`) or `POST
-/gate/reload` reads the file again. Classes, clients, keys, and the
-admission, queue, and eviction settings change at once, and waiting
-requests keep their place in line. Backends, `listen`, `upstream`, and
-`mode` need a restart. An invalid file is refused, and the gate keeps
-running on the configuration it has.
+/gate/reload` reads the file again. Classes, client rules, keys, and runtime
+policy limits (such as generation caps, backfill bounds, preemption limits, and
+snapshot budgets) change at once, and waiting requests keep their place in line.
+Settings fixed at startup (listeners, backends, `mode`, queue/eviction
+strategy, and tokenizer configuration) are reported in the reload response's
+`notes` when changed. An invalid file is refused, and the gate keeps running on
+the configuration it has.
 
 ### The sections
 
@@ -777,7 +779,7 @@ Named after vLLM and llm-d conventions, so existing dashboards translate.
 One line per finished request (`observe.access_log`):
 
 ```
-INFO gate_server::runtime: done ticket=41 request_id="req-41" client=chat-ui class=interactive model="qwen" dialect="openai_chat" backend="gpu0" slot=1 outcome="ok" status=200 prompt=7452 cached=7104 generated=757 measure_ms=3 queue_ms=0 ttft_ms=412 total_ms=15211 tokens_per_second=52.4 preempted=0 bounced=0
+INFO gate_server::engine::report: done ticket=41 request_id="req-41" client=chat-ui class=interactive model="qwen" dialect="openai_chat" backend="gpu0" slot=1 outcome="ok" status=200 prompt=7452 cached=7104 generated=757 measure_ms=3 queue_ms=0 ttft_ms=412 total_ms=15211 tokens_per_second=52.4 preempted=0 bounced=0
 ```
 
 `log_format = "json"` writes the same as JSON for log collectors, and

@@ -4,8 +4,9 @@
 # gives a working gate in front of http://127.0.0.1:8081 on port 8080.
 # Durations accept ms/s/m/h/d ("250ms", "30s", "10m"); sizes accept
 # B/KB/MB/GB/TB and KiB/MiB/GiB/TiB. SIGHUP (or POST /gate/reload) reloads
-# this file: classes, clients, keys, and admission, queue, and eviction
-# settings apply at once; backends and the listen address need a restart.
+# this file: classes, client rules, keys, and runtime policy limits apply at
+# once; listeners, backends, queue/eviction strategy, and tokenizer settings
+# note in the reload response when a restart is required.
 
 [server]
 # Where clients connect. Point your apps here instead of at llama-server.
@@ -19,6 +20,13 @@ upstream = "http://127.0.0.1:8081"
 mode = "enforce"
 # Largest request body accepted; images arrive base64-encoded.
 max_body = "64MiB"
+# How long a client may take to send its request body / headers.
+body_timeout = "2m"
+header_timeout = "30s"
+# Request bodies held in memory across waiting/running requests before 503 busy.
+max_held_bytes = "256MiB"
+# Maximum concurrent client connections accepted at once.
+max_connections = 1024
 # After a shutdown signal, how long running requests may finish.
 drain = "30s"
 # Headers removed before forwarding. x-conversation-id makes llama.cpp keep

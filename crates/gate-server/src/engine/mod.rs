@@ -45,6 +45,7 @@ mod view;
 mod watcher;
 
 pub use reload::{restart_notes, scheduler_config};
+pub(crate) use report::rejection_reason;
 pub use watcher::{namespace, watch_upstream};
 
 /// The answer to a waiting request.
@@ -608,14 +609,20 @@ impl Engine {
             reply,
         } = arrival;
         // Classes are matched by name: a reload between the request's
-        // identification and now may have renumbered them.
+        // identification and now may have renumbered or removed them.
         let mut demand = demand;
+        let default_class = self
+            .class_names
+            .iter()
+            .position(|name| **name == self.config.clients.default_class)
+            .and_then(|index| u16::try_from(index).ok())
+            .map_or(ClassId(0), ClassId);
         demand.class = self
             .class_names
             .iter()
             .position(|name| **name == *class)
             .and_then(|index| u16::try_from(index).ok())
-            .map_or(demand.class, ClassId);
+            .map_or(default_class, ClassId);
         self.metrics.count(
             "llama_gate_prompt_tokens_total",
             labels(&[("measurement", measured)]),

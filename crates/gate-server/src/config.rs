@@ -142,7 +142,7 @@ pub enum LayoutKind {
 #[serde(default, deny_unknown_fields)]
 pub struct KvConfig {
     /// llama.cpp does not report whether its cache is unified; say so here
-    /// (or let `llama-gate run` read it from the server's flags).
+    /// (or let `llama-gate -- llama-server ...` read it from the server's flags).
     pub layout: LayoutKind,
     /// Total cells (unified) or cells per slot (split). 0 discovers the
     /// value from the server.

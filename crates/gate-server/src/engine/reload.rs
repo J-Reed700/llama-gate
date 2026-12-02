@@ -8,7 +8,6 @@ impl Engine {
     /// restart, which the returned notes say.
     pub(super) fn reconfigure(&mut self, config: Arc<Config>) -> Result<Vec<String>, String> {
         config.validate()?;
-        let notes = Vec::new();
         let names = config.class_names();
         let default = names
             .iter()
@@ -26,8 +25,8 @@ impl Engine {
             .reconfigure(scheduler_config(&config), class_of);
         self.class_names = config.class_names();
         self.config = config;
-        info!(notes = ?notes, "configuration reloaded");
-        Ok(notes)
+        info!(classes = self.class_names.len(), "configuration reloaded");
+        Ok(Vec::new())
     }
 }
 
@@ -70,6 +69,10 @@ pub fn restart_notes(current: &Config, next: &Config) -> Vec<String> {
             "server.drain",
             current.server.drain.0 != next.server.drain.0,
         ),
+        (
+            "server.default_model",
+            current.server.default_model != next.server.default_model,
+        ),
         ("queue.tick", current.queue.tick.0 != next.queue.tick.0),
         ("queue.order", current.queue.order != next.queue.order),
         (
@@ -102,12 +105,37 @@ pub fn restart_notes(current: &Config, next: &Config) -> Vec<String> {
             current.observe.dashboard != next.observe.dashboard,
         ),
         (
+            "observe.log_format",
+            current.observe.log_format != next.observe.log_format,
+        ),
+        (
+            "observe.log_level",
+            current.observe.log_level != next.observe.log_level,
+        ),
+        (
             "admission.incremental",
             current.admission.incremental != next.admission.incremental,
         ),
         (
             "admission.token_cache",
             current.admission.token_cache != next.admission.token_cache,
+        ),
+        (
+            "admission.media_tokens",
+            current.admission.media_tokens != next.admission.media_tokens,
+        ),
+        (
+            "admission.bytes_per_token",
+            (current.admission.bytes_per_token - next.admission.bytes_per_token).abs()
+                > f64::EPSILON,
+        ),
+        (
+            "admission.prefix_block",
+            current.admission.prefix_block != next.admission.prefix_block,
+        ),
+        (
+            "admission.verify_every",
+            current.admission.verify_every != next.admission.verify_every,
         ),
     ] {
         if changed {
