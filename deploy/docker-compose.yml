@@ -16,6 +16,8 @@ services:
       - --parallel
       - "2"
       - --kv-unified
+      # Let the gate decide when idle contexts are saved or cleared.
+      - --no-cache-idle-slots
       # The gate saves idle contexts here and restores them on demand.
       - --slot-save-path
       - /slots/

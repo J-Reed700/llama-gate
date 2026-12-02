@@ -119,7 +119,8 @@ impl Measurer {
         size: usize,
         scope: Option<&str>,
     ) -> Measurement {
-        let media = dialect.media(body).saturating_mul(self.config.media_tokens);
+        let media_count = dialect.media(body);
+        let media = media_count.saturating_mul(self.config.media_tokens);
         let generates = dialect.generates();
         let mut measurement = Measurement {
             prompt: 0,
@@ -145,7 +146,7 @@ impl Measurer {
                 let mut exact = true;
                 for item in items {
                     let size = Self::size_of(&item).unwrap_or(share);
-                    let tokens = match self.tokens(item).await {
+                    let tokens = match self.tokens(&item).await {
                         Some(tokenized) => tokenized.tokens.len() as Tokens,
                         None => {
                             exact = false;
@@ -160,7 +161,7 @@ impl Measurer {
                 measurement.exact = exact;
                 measurement.prefix = Prefix::opaque(measurement.prompt);
             }
-            prompt => match self.tokens(prompt).await {
+            prompt => match self.tokens(&prompt).await {
                 Some(tokenized) => {
                     let namespace = match scope {
                         Some(scope) => format!("{}\u{1f}{scope}", self.config.namespace),
@@ -174,7 +175,15 @@ impl Measurer {
                     measurement.mismatch = tokenized.mismatch;
                 }
                 None => {
-                    measurement.prompt = self.estimate(size) + media;
+                    // When the request carries inline media (e.g. a multi-MB
+                    // base64 image), the raw HTTP body size would charge the
+                    // image payload as text tokens on top of `media`.
+                    let bytes = if media_count > 0 {
+                        Self::size_of(&prompt).unwrap_or(size)
+                    } else {
+                        size
+                    };
+                    measurement.prompt = self.estimate(bytes) + media;
                     measurement.prefix = Prefix::opaque(measurement.prompt);
                 }
             },
@@ -186,15 +195,15 @@ impl Measurer {
     }
 
     /// Exact tokens for one prompt, when the server can provide them.
-    async fn tokens(&self, prompt: Prompt) -> Option<Tokenized> {
+    async fn tokens(&self, prompt: &Prompt) -> Option<Tokenized> {
         match prompt {
             Prompt::Tokens(tokens) => Some(Tokenized {
-                tokens,
+                tokens: tokens.clone(),
                 method: Method::Full,
                 mismatch: false,
             }),
             Prompt::Text(text) if self.capabilities.tokenize => {
-                let tokens = self.server.tokenize(&text).await.ok()?;
+                let tokens = self.server.tokenize(text).await.ok()?;
                 Some(Tokenized {
                     tokens,
                     method: Method::Full,
@@ -236,8 +245,9 @@ impl Measurer {
         match prompt {
             Prompt::Text(text) => Some(text.len()),
             Prompt::Tokens(tokens) => Some(tokens.len() * 2),
-            Prompt::Chat(chat) => Some(chat.to_string().len()),
-            _ => None,
+            Prompt::Chat(chat) => Some(text_only(chat).to_string().len()),
+            Prompt::Many(items) => items.iter().map(Self::size_of).sum(),
+            Prompt::Unknown => None,
         }
     }
 
@@ -251,32 +261,58 @@ impl Measurer {
     }
 }
 
-/// The chat with media parts removed, so rendering the template never has
-/// to fetch or decode an image; media are counted separately.
-fn text_only(mut chat: Value) -> Value {
-    if let Some(messages) = chat.get_mut("messages").and_then(Value::as_array_mut) {
-        for message in messages {
-            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
-                parts.retain(|part| {
-                    matches!(
-                        part.get("type").and_then(Value::as_str),
-                        None | Some("text")
-                    )
-                });
-            }
+/// The chat with media parts removed, so rendering the template or estimating
+/// prompt bytes never re-copies or counts an inline image; media are counted
+/// separately.
+fn text_only(chat: &Value) -> Value {
+    let Some(object) = chat.as_object() else {
+        return chat.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(object.len());
+    for (key, value) in object {
+        // Generation settings do not change the rendered prompt.
+        if key == "stream" {
+            continue;
+        }
+        if key == "messages"
+            && let Some(messages) = value.as_array()
+        {
+            let cleaned: Vec<Value> = messages
+                .iter()
+                .map(|message| {
+                    let Some(msg) = message.as_object() else {
+                        return message.clone();
+                    };
+                    let mut msg_out = serde_json::Map::with_capacity(msg.len());
+                    for (mk, mv) in msg {
+                        if mk == "content"
+                            && let Some(parts) = mv.as_array()
+                        {
+                            let kept: Vec<Value> = parts
+                                .iter()
+                                .filter(|part| !crate::dialect::is_media(part))
+                                .cloned()
+                                .collect();
+                            msg_out.insert(mk.clone(), Value::Array(kept));
+                        } else {
+                            msg_out.insert(mk.clone(), mv.clone());
+                        }
+                    }
+                    Value::Object(msg_out)
+                })
+                .collect();
+            out.insert(key.clone(), Value::Array(cleaned));
+        } else {
+            out.insert(key.clone(), value.clone());
         }
     }
-    // Generation settings do not change the rendered prompt.
-    if let Some(object) = chat.as_object_mut() {
-        object.remove("stream");
-    }
-    chat
+    Value::Object(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Embeddings, OpenAiChat, Rerank, Timeouts};
+    use crate::{AnthropicMessages, Embeddings, OpenAiChat, OpenAiResponses, Rerank, Timeouts};
     use serde_json::json;
 
     async fn fake_server() -> String {
@@ -367,5 +403,66 @@ mod tests {
         assert_eq!(measurement.prompt, 500);
         assert!(!measurement.exact);
         assert!(measurement.prefix.is_opaque());
+    }
+
+    #[tokio::test]
+    async fn without_tokenization_media_payloads_are_not_counted_as_text_bytes() {
+        let server = Server::new("http://127.0.0.1:9", Timeouts::default()).unwrap();
+        let measurer = Measurer::new(server, Capabilities::default(), MeasurerConfig::default());
+        let blob = "A".repeat(4_000_000);
+
+        let openai_chat = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "it's that"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{blob}")}}
+        ]}]});
+        let chat_m = measurer
+            .measure(&OpenAiChat, &openai_chat, blob.len() + 200)
+            .await;
+        assert!(
+            chat_m.prompt > 4096 && chat_m.prompt < 4500,
+            "got {}",
+            chat_m.prompt
+        );
+        assert!(!chat_m.exact);
+
+        let anthropic = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "it's that"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": blob}}
+        ]}]});
+        let anth_m = measurer
+            .measure(&AnthropicMessages, &anthropic, blob.len() + 200)
+            .await;
+        assert!(
+            anth_m.prompt > 4096 && anth_m.prompt < 4500,
+            "got {}",
+            anth_m.prompt
+        );
+
+        let responses = json!({"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "it's that"},
+            {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{blob}")}
+        ]}]});
+        let resp_m = measurer
+            .measure(&OpenAiResponses, &responses, blob.len() + 200)
+            .await;
+        assert!(
+            resp_m.prompt > 4096 && resp_m.prompt < 4500,
+            "got {}",
+            resp_m.prompt
+        );
+
+        // Even when media_tokens is configured to 0, inline media bytes must not be charged as text.
+        let zero_media = Measurer::new(
+            Server::new("http://127.0.0.1:9", Timeouts::default()).unwrap(),
+            Capabilities::default(),
+            MeasurerConfig {
+                media_tokens: 0,
+                ..MeasurerConfig::default()
+            },
+        );
+        let zero_m = zero_media
+            .measure(&OpenAiChat, &openai_chat, blob.len() + 200)
+            .await;
+        assert!(zero_m.prompt < 200, "got {}", zero_m.prompt);
     }
 }

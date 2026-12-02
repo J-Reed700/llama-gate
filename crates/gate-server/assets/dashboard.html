@@ -631,7 +631,7 @@ function describe(e) {
       return ['serious', 'x', `rejected ${B(who)}: ${esc(String(e.reason ?? 'refused').replace(/_/g, ' '))}${e.status != null ? ' (' + esc(e.status) + ')' : ''}`];
     case 'evict':
       if (e.outcome === 'saved') return ['warn', 'out', `saved idle context ${where}: ${tok(e.tokens)} tokens, ${fBytes(e.bytes)} in ${fDur(e.ms)}`];
-      if (e.outcome === 'erased') return ['muted', 'out', `erased idle context ${where}: ${tok(e.tokens)} tokens freed`];
+      if (e.outcome === 'erased' || e.outcome === 'erased_unsupported') return ['muted', 'out', `erased idle context ${where}: ${tok(e.tokens)} tokens freed`];
       return ['bad', 'out', `could not evict ${where} (${tok(e.tokens)} tokens): ${esc(e.outcome ?? 'failed')}`];
     case 'save':
       return e.outcome === 'failed' ? ['bad', 'disk', `failed to save a snapshot of ${where}`]

@@ -124,7 +124,7 @@ pub(super) fn rejection_status(rejection: &Rejection) -> u16 {
     }
 }
 
-pub(super) fn rejection_reason(rejection: &Rejection) -> &'static str {
+pub(crate) fn rejection_reason(rejection: &Rejection) -> &'static str {
     match rejection {
         Rejection::TooLarge { .. } => "too_large",
         Rejection::Timeout { .. } => "timeout",

@@ -270,7 +270,7 @@ fn part_texts(parts: &[Value]) -> String {
 }
 
 /// Whether a content part is something other than text.
-fn is_media(part: &Value) -> bool {
+pub(crate) fn is_media(part: &Value) -> bool {
     !matches!(
         part.get("type").and_then(Value::as_str),
         None | Some("text" | "input_text" | "output_text" | "refusal")

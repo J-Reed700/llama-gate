@@ -214,7 +214,10 @@ special token. The gate learns the template's special tokens from the server
 (the tokens that only appear when special tokens are parsed) and cuts only
 right before one, never after whitespace. It checks itself against full
 tokenizations, the first few and then one in `verify_every`; a single
-disagreement turns the cache off for that model.
+disagreement turns the cache off for that model. When an upstream does not
+expose `/tokenize`, the measurer falls back to byte estimation on text-only
+prompt content (stripping inline base64 media payloads before estimating bytes)
+plus `media_count * media_tokens`.
 
 ## The runtime
 

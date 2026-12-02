@@ -52,20 +52,10 @@ pub(super) fn refusal(rejection: &Rejection, retry_after: Duration) -> Response 
         _ => json!(status.as_u16()),
     };
     let mut response = error_with_code(status, kind, message, code);
-    let reason = serde_json::to_value(rejection)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    if let Ok(value) = HeaderValue::from_str(&reason) {
-        response
-            .headers_mut()
-            .insert("x-gate-rejected-reason", value);
-    }
+    let reason = crate::engine::rejection_reason(rejection);
+    response
+        .headers_mut()
+        .insert("x-gate-rejected-reason", HeaderValue::from_static(reason));
     if matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE

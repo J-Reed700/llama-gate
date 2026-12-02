@@ -97,9 +97,18 @@ impl Engine {
             Command::Evict { slot, save, op } => {
                 let (server, store, sender, clock) = self.tools(slot.backend)?;
                 let backend = self.name(slot.backend);
+                let isolated_slots = self.has_isolated_slots(slot.backend);
                 tokio::spawn(async move {
-                    let (outcome, detail) =
-                        evict(&server, &store, &sender, &backend, slot, save, "evict").await;
+                    let (outcome, detail) = evict(
+                        &server,
+                        &store,
+                        &sender,
+                        &backend,
+                        slot,
+                        save,
+                        isolated_slots,
+                    )
+                    .await;
                     let _ = sender.send(Message::Outcome {
                         event: Event::Evicted {
                             slot,
@@ -318,11 +327,20 @@ impl Engine {
             }
         }
         let (server, store, sender, clock) = self.tools(slot.backend)?;
+        let isolated_slots = self.has_isolated_slots(slot.backend);
         tokio::spawn(async move {
             // The handler drops its connection; the server then stops the
             // request and runs the save, which it defers until it has.
-            let (outcome, detail) =
-                evict(&server, &store, &sender, &backend, slot, save, "preempt").await;
+            let (outcome, detail) = evict(
+                &server,
+                &store,
+                &sender,
+                &backend,
+                slot,
+                save,
+                isolated_slots,
+            )
+            .await;
             let _ = sender.send(Message::Outcome {
                 event: Event::Preempted {
                     slot,
@@ -334,6 +352,19 @@ impl Engine {
             });
         });
         None
+    }
+
+    /// True when each slot on `backend` owns its own KV budget (either split
+    /// across slots or single-slot), so an unsupported erase cannot leak KV
+    /// cells into another slot's unified pool.
+    fn has_isolated_slots(&self, backend: BackendId) -> bool {
+        self.backends
+            .get(usize::from(backend.0))
+            .is_some_and(|state| {
+                let kind = state.config.layout.unwrap_or(self.config.kv.layout);
+                matches!(kind, LayoutKind::Split)
+                    || state.info.as_ref().is_some_and(|info| info.slots <= 1)
+            })
     }
 
     pub(super) fn tools(
@@ -363,7 +394,7 @@ pub(super) async fn evict(
     backend: &str,
     slot: SlotId,
     save: Option<SnapshotId>,
-    kind: &str,
+    isolated_slots: bool,
 ) -> (EvictOutcome, Value) {
     let started = Instant::now();
     let mut saved = None;
@@ -405,17 +436,28 @@ pub(super) async fn evict(
                         bytes: report.bytes.max(1),
                         tokens: report.tokens.unwrap_or(0),
                     },
-                    json!({"type": kind, "backend": backend, "slot": slot.index, "outcome": "saved", "tokens": report.tokens, "bytes": report.bytes, "ms": millis()}),
+                    json!({"type": "evict", "backend": backend, "slot": slot.index, "outcome": "saved", "tokens": report.tokens, "bytes": report.bytes, "ms": millis()}),
                 )
             }
             None => {
                 debug!(backend, slot = slot.index, "cleared context");
                 (
                     EvictOutcome::Erased,
-                    json!({"type": kind, "backend": backend, "slot": slot.index, "outcome": "erased", "ms": millis()}),
+                    json!({"type": "evict", "backend": backend, "slot": slot.index, "outcome": "erased", "ms": millis()}),
                 )
             }
         },
+        Err(ServerError::Unsupported(_)) if saved.is_none() && isolated_slots => {
+            debug!(
+                backend,
+                slot = slot.index,
+                "server does not support slot erase; isolated slot will overwrite on next dispatch"
+            );
+            (
+                EvictOutcome::Erased,
+                json!({"type": "evict", "backend": backend, "slot": slot.index, "outcome": "erased_unsupported", "ms": millis()}),
+            )
+        }
         Err(error) => {
             warn!(backend, slot = slot.index, %error, "clearing the slot failed; it will be retried");
             if let Some((snapshot, _)) = saved
@@ -425,7 +467,7 @@ pub(super) async fn evict(
             }
             (
                 EvictOutcome::Failed,
-                json!({"type": kind, "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis()}),
+                json!({"type": "evict", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis()}),
             )
         }
     }
