@@ -271,3 +271,22 @@ dashboard = true
 access_log = true
 # Finished requests kept for the status page and dashboard.
 recent = 200
+
+# Optional on-demand model switching via an external HTTP switcher service
+# (any supervisor, container controller, or multi-model launcher that serves
+# GET /status and POST /switch {"model": "..."}).
+#
+# [switcher]
+# url = "http://127.0.0.1:8089"
+# # Optional shared secret sent as X-Switcher-Token on POST /switch.
+# token = ""
+# # Environment variable fallback when token is empty.
+# token_env = "MODEL_SWITCHER_TOKEN"
+# # HTTP timeout for POST /switch.
+# timeout = "210s"
+# # Minimum residency before another automatic switch is allowed (0s disables).
+# cooldown = "0s"
+# models = [
+#   { id = "model-a", aliases = ["coder", "default"] },
+#   { id = "model-b", aliases = ["planner", "architect"] },
+# ]
