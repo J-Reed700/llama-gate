@@ -55,6 +55,7 @@ pub struct FakeState {
     /// as llama.cpp does while it loads.
     pub loading: AtomicU64,
     pub request_ids: Mutex<Vec<String>>,
+    pub seen_models: Mutex<Vec<String>>,
     next_task: AtomicI64,
     freed: Notify,
 }
@@ -108,6 +109,7 @@ impl Fake {
             model: model.into(),
             loading: AtomicU64::new(0),
             request_ids: Mutex::new(Vec::new()),
+            seen_models: Mutex::new(Vec::new()),
             next_task: AtomicI64::new(0),
             freed: Notify::new(),
         });
@@ -398,6 +400,9 @@ async fn chat(
         .and_then(|value| value.to_str().ok())
     {
         state.request_ids.lock().unwrap().push(id.to_owned());
+    }
+    if let Some(model) = body.get("model").and_then(Value::as_str) {
+        state.seen_models.lock().unwrap().push(model.to_owned());
     }
     let mut left = state.loading.load(Ordering::SeqCst);
     while left > 0 {

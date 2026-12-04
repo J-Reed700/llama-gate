@@ -36,6 +36,10 @@ pub struct Config {
     pub clients: ClientsConfig,
     pub auth: AuthConfig,
     pub observe: ObserveConfig,
+    /// Optional external model switcher for swapping the backend's loaded model
+    /// on demand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switcher: Option<SwitcherConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -502,6 +506,62 @@ impl Default for ObserveConfig {
     }
 }
 
+/// Coordinates on-demand model swaps with an external HTTP switcher service.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwitcherConfig {
+    /// Base URL of the switcher HTTP service (for example `http://127.0.0.1:8089`).
+    pub url: String,
+    /// Optional shared secret sent in the `X-Switcher-Token` header on `POST /switch`.
+    pub token: String,
+    /// Optional environment variable name holding the shared secret when `token` is empty.
+    pub token_env: String,
+    /// HTTP timeout for `POST /switch` requests.
+    pub timeout: Span,
+    /// Minimum time between automatic switches (`0s` disables cooldown).
+    pub cooldown: Span,
+    /// Models the switcher can load on demand.
+    pub models: Vec<SwitcherModel>,
+}
+
+impl Default for SwitcherConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: String::new(),
+            token_env: String::new(),
+            timeout: Span::secs(210),
+            cooldown: Span::secs(0),
+            models: Vec::new(),
+        }
+    }
+}
+
+impl SwitcherConfig {
+    /// Resolves the shared secret from `token`, falling back to `token_env`.
+    pub fn resolved_token(&self) -> Option<String> {
+        if !self.token.is_empty() {
+            return Some(self.token.clone());
+        }
+        if !self.token_env.is_empty() {
+            return std::env::var(&self.token_env)
+                .ok()
+                .filter(|value| !value.is_empty());
+        }
+        None
+    }
+}
+
+/// One model managed by the external switcher.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwitcherModel {
+    /// Canonical model ID advertised in `/v1/models` and sent to `POST /switch`.
+    pub id: String,
+    /// Alternative names or role labels that resolve to this model (case-insensitive).
+    pub aliases: Vec<String>,
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let mut config: Config =
@@ -536,6 +596,7 @@ impl Config {
             clients,
             auth,
             observe,
+            switcher,
         } = next;
 
         let ServerConfig {
@@ -628,6 +689,7 @@ impl Config {
         merged.auth = auth;
         merged.observe.access_log = access_log;
         merged.observe.recent = recent;
+        merged.switcher = switcher;
         merged
     }
 
@@ -861,5 +923,55 @@ mod tests {
         assert!(notes.contains("eviction.mode"), "{notes}");
         assert!(notes.contains("observe.dashboard"), "{notes}");
         assert!(!notes.contains("[kv]"), "kv already staged: {notes}");
+    }
+
+    #[test]
+    fn switcher_config_parses_and_validates() {
+        let config = Config::from_toml(
+            r#"
+            [switcher]
+            url = "http://127.0.0.1:8089"
+            token = "secret-token"
+            timeout = "180s"
+            cooldown = "30s"
+            models = [
+                { id = "model-a", aliases = ["coder", "default"] },
+                { id = "model-b", aliases = ["planner"] },
+            ]
+            "#,
+        )
+        .unwrap();
+        let switcher = config.switcher.as_ref().unwrap();
+        assert_eq!(switcher.url, "http://127.0.0.1:8089");
+        assert_eq!(switcher.resolved_token().as_deref(), Some("secret-token"));
+        assert_eq!(switcher.timeout.0, Duration::from_secs(180));
+        assert_eq!(switcher.cooldown.0, Duration::from_secs(30));
+        assert_eq!(switcher.models.len(), 2);
+
+        // Invalid switcher configs are rejected with clear messages.
+        let bad_url = Config::from_toml("[switcher]\nurl = \"localhost:8089\"")
+            .unwrap_err()
+            .to_string();
+        assert!(bad_url.contains("switcher.url"), "{bad_url}");
+
+        let bad_timeout =
+            Config::from_toml("[switcher]\nurl = \"http://127.0.0.1:8089\"\ntimeout = \"0s\"")
+                .unwrap_err()
+                .to_string();
+        assert!(bad_timeout.contains("switcher.timeout"), "{bad_timeout}");
+
+        let dup_alias = Config::from_toml(
+            r#"
+            [switcher]
+            url = "http://127.0.0.1:8089"
+            models = [
+                { id = "model-a", aliases = ["shared"] },
+                { id = "model-b", aliases = ["SHARED"] },
+            ]
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dup_alias.contains("collides"), "{dup_alias}");
     }
 }

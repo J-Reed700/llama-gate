@@ -12,6 +12,7 @@ use crate::config::{Config, Mode};
 use crate::control::Control;
 use crate::engine::{Arrival, BackendLink, Grant, Handle, Report};
 use crate::models::Models;
+use crate::switcher::{SwitchError, Switcher};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
@@ -68,10 +69,12 @@ pub struct AppState {
     pub reloading: tokio::sync::Mutex<()>,
 }
 
-/// What a request is served under: one configuration and its rules.
+/// What a request is served under: one configuration, its rules, and optional
+/// model switcher.
 pub struct Live {
     pub config: Arc<Config>,
     pub identify: Arc<dyn Identify>,
+    pub switcher: Option<Arc<Switcher>>,
 }
 
 impl AppState {
@@ -89,6 +92,10 @@ impl AppState {
 
     pub fn identify(&self) -> Arc<dyn Identify> {
         self.live().identify.clone()
+    }
+
+    pub fn switcher(&self) -> Option<Arc<Switcher>> {
+        self.live().switcher.clone()
     }
 
     /// Puts a reloaded configuration and its rules in force together.
@@ -125,6 +132,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(&format!("{prefix}/health"), get(health))
         .route(&format!("{prefix}/events"), get(events))
         .route(&format!("{prefix}/reload"), post(reload))
+        .route(&format!("{prefix}/switch"), post(switch_model))
         .route("/v1/models", get(models))
         .route("/v1/models/{*model}", get(model_info));
     if config.observe.dashboard {
@@ -227,7 +235,7 @@ async fn proxy(
                 );
             }
         };
-    let body = if parts.method == Method::POST {
+    let mut body = if parts.method == Method::POST {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -293,6 +301,26 @@ async fn proxy(
             &request_id,
         );
     };
+    if let (Some(switcher), Some(requested)) = (&live.switcher, requested_model.as_deref())
+        && switcher.resolve(requested).is_some()
+    {
+        match switcher.ensure_model(requested, false).await {
+            Ok(outcome) => {
+                if outcome.switched() {
+                    wait_for_backend_ready(&state, Some(model), SWITCH_READY_TIMEOUT).await;
+                }
+                if let Some(live_id) =
+                    resolve_live_model_id(&state, Some(model), switcher, outcome.live_id).await
+                    && let Some(object) = body.as_object_mut()
+                {
+                    object.insert("model".into(), Value::String(live_id));
+                }
+            }
+            Err(problem) => {
+                return with_request_id(switch_error_response(problem), &request_id);
+            }
+        }
+    }
     // From here the parsed body is all the request needs.
     let size = bytes.len();
     drop(bytes);
@@ -392,6 +420,93 @@ fn decode(value: &str) -> String {
 
 fn is_slot_action(method: &Method, path: &str) -> bool {
     *method == Method::POST && path.starts_with("/slots/")
+}
+
+/// How long to wait after an actual model switch for the backend to report ready.
+pub(super) const SWITCH_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) async fn wait_for_backend_ready(
+    state: &AppState,
+    model: Option<ModelId>,
+    timeout: Duration,
+) {
+    let Some(link) = state.backend_for(model) else {
+        return;
+    };
+    let mut health = link.health.clone();
+    let _ = tokio::time::timeout(timeout, async {
+        if *health.borrow() != Health::Ready {
+            let _ = health.wait_for(|state| *state == Health::Ready).await;
+        }
+        while link.server.health().await != Health::Ready {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+}
+
+async fn resolve_live_model_id(
+    state: &AppState,
+    model: Option<ModelId>,
+    switcher: &Switcher,
+    outcome_live_id: Option<String>,
+) -> Option<String> {
+    if let Some(id) = outcome_live_id.filter(|value| !value.is_empty()) {
+        return Some(id);
+    }
+    if let Some(id) = switcher.live_model_id() {
+        return Some(id);
+    }
+    let link = state.backend_for(model)?;
+    let url = format!("{}/v1/models", link.server.base());
+    let mut request = link.server.http().get(&url);
+    if let Some(key) = &link.api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().await.ok()?;
+    let id = payload
+        .get("data")
+        .and_then(Value::as_array)?
+        .first()?
+        .get("id")
+        .and_then(Value::as_str)?
+        .to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    switcher.set_live_model_id(id.clone());
+    Some(id)
+}
+
+pub(super) fn switch_error_response(problem: SwitchError) -> Response {
+    match problem {
+        SwitchError::UnknownModel(_) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            problem.to_string(),
+        ),
+        SwitchError::Cooldown { remaining, .. } => {
+            let mut response = error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                problem.to_string(),
+            );
+            let retry_after = remaining.as_secs().max(1).to_string();
+            if let Ok(value) = HeaderValue::from_str(&retry_after) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        }
+        SwitchError::Transport(_) | SwitchError::Remote { .. } | SwitchError::Protocol(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            problem.to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
