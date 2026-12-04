@@ -36,6 +36,7 @@ impl Config {
         self.validate_observe(&mut problems);
         self.validate_queue(&mut problems);
         self.validate_kv(&backends, &mut problems);
+        self.validate_switcher(&mut problems);
         if problems.is_empty() {
             Ok(())
         } else {
@@ -233,6 +234,42 @@ impl Config {
                     "backend {:?}: margin must be smaller than capacity",
                     backend.name
                 ));
+            }
+        }
+    }
+
+    fn validate_switcher(&self, problems: &mut Vec<String>) {
+        let Some(switcher) = &self.switcher else {
+            return;
+        };
+        if !(switcher.url.starts_with("http://") || switcher.url.starts_with("https://")) {
+            problems.push("switcher.url must be an http:// or https:// URL".into());
+        }
+        if switcher.timeout.0.is_zero() {
+            problems.push("switcher.timeout must be greater than 0".into());
+        }
+        let mut seen = BTreeSet::new();
+        for model in &switcher.models {
+            let id = model.id.trim();
+            if id.is_empty() {
+                problems.push("every switcher model needs a non-empty id".into());
+                continue;
+            }
+            if !seen.insert(id.to_ascii_lowercase()) {
+                problems.push(format!("switcher model name {:?} is used twice", model.id));
+            }
+            for alias in &model.aliases {
+                let trimmed = alias.trim();
+                if trimmed.is_empty() {
+                    problems.push(format!("switcher model {:?} has an empty alias", model.id));
+                    continue;
+                }
+                if !seen.insert(trimmed.to_ascii_lowercase()) {
+                    problems.push(format!(
+                        "switcher alias {:?} on model {:?} collides with another model or alias",
+                        alias, model.id
+                    ));
+                }
             }
         }
     }

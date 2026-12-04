@@ -21,6 +21,7 @@
 pub mod clients;
 pub mod config;
 pub mod launcher;
+pub mod switcher;
 pub mod units;
 
 mod control;
@@ -37,6 +38,7 @@ use crate::engine::{BackendLink, Engine, Handle, Policies, Watcher};
 use crate::http::AppState;
 use crate::models::Models;
 use crate::snapshots::SnapshotStore;
+use crate::switcher::Switcher;
 use gate_core::{BackendId, EvictionOrder, QueueOrder};
 use gate_llama::{
     Capabilities, Dialects, Health, Measurer, MeasurerConfig, Server, Timeouts, TokenCache,
@@ -155,6 +157,13 @@ impl Gate {
             .validate()
             .map_err(|error| invalid_input(error.to_string()))?;
         let config = Arc::new(config);
+        let switcher = config
+            .switcher
+            .clone()
+            .map(Switcher::new)
+            .transpose()
+            .map_err(|error| invalid_input(format!("switcher: {error}")))?
+            .map(Arc::new);
         let models = Arc::new(Models::default());
         let wired = build_backends(&config, &models)?;
         let backends: Vec<Arc<BackendLink>> =
@@ -163,6 +172,7 @@ impl Gate {
         let engine = tokio::spawn(engine.run());
         let state = build_app_state(
             config.clone(),
+            switcher,
             handle.clone(),
             backends,
             models,
@@ -250,8 +260,10 @@ fn build_backends(config: &Config, models: &Models) -> std::io::Result<WiredBack
     Ok(WiredBackends { links, watchers })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_app_state(
     config: Arc<Config>,
+    switcher: Option<Arc<Switcher>>,
     handle: Handle,
     backends: Vec<Arc<BackendLink>>,
     models: Arc<Models>,
@@ -271,7 +283,11 @@ fn build_app_state(
         )),
     };
     Arc::new(AppState {
-        live: RwLock::new(Arc::new(http::Live { config, identify })),
+        live: RwLock::new(Arc::new(http::Live {
+            config,
+            identify,
+            switcher,
+        })),
         handle,
         backends,
         models,

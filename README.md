@@ -522,6 +522,38 @@ A llama-server in **router mode** serves several models from one URL. Give
 each model an entry with that URL and `router = true`; the gate then names
 the model in each request it forwards.
 
+### On-demand model switching
+
+When one GPU hosts several models one at a time, `[switcher]` lets the gate
+coordinate swaps with an external HTTP switcher service (a process supervisor,
+systemd wrapper, container controller, or multi-model launcher):
+
+```toml
+[switcher]
+url = "http://127.0.0.1:8089"
+token_env = "MODEL_SWITCHER_TOKEN" # optional; sent as X-Switcher-Token
+timeout = "210s"
+cooldown = "0s"                    # optional minimum residency between auto-swaps
+models = [
+  { id = "model-a", aliases = ["coder", "default"] },
+  { id = "model-b", aliases = ["planner", "architect"] },
+]
+```
+
+Configured models are merged into `GET /v1/models` alongside the active
+backend's entry. An inference request naming an unloaded model (or alias)
+triggers a single serialized swap — concurrent requests coalesce onto it —
+waits briefly for the backend to report ready, and rewrites the outgoing
+`model` field to the backend's live model ID. `POST /gate/switch` with
+`{"model": "..."}` forces a swap manually (bypassing `cooldown`), and
+`GET /gate/status` includes the current `switcher` state.
+
+The switcher service implements two JSON endpoints:
+
+- `GET /status` → `{"active_model": "...", "live_model_id": "..."}`
+- `POST /switch` with `{"model": "..."}` (and optional `X-Switcher-Token`)
+  → `{"status": "switched" | "already_active", "model": "...", "live_id": "...", "elapsed_s": 0.0}`
+
 ## Recipes
 
 ### Chat first, agents in the background
@@ -733,6 +765,7 @@ asks for one and remembers it in the browser.
 | `GET /gate/metrics` | Prometheus metrics |
 | `GET /gate/health` | `200` while the gate runs, with each server's state; always open |
 | `POST /gate/reload` | Reloads the configuration file |
+| `POST /gate/switch` | Forces an on-demand model swap (`{"model": "..."}`) when `[switcher]` is configured |
 
 All but `/gate/health` and the dashboard page need an admin key when
 `admin_keys` are set (`/gate/metrics` not, with `public_metrics = true`).
