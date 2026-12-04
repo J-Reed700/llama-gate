@@ -132,6 +132,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         router = router
             .route(&format!("{prefix}/"), get(dashboard))
             .route(&format!("{prefix}/dashboard"), get(dashboard))
+            .route(&format!("{prefix}/demo.js"), get(dashboard_demo))
             .route(
                 &prefix,
                 get(move || async move {
@@ -269,14 +270,16 @@ async fn proxy(
         };
         return relay(
             &state,
-            &link,
-            &parts.method,
-            &parts.uri,
-            &parts.headers,
-            peer,
-            bytes,
-            owns_key,
-            &request_id,
+            Forward {
+                link: &link,
+                method: &parts.method,
+                uri: &parts.uri,
+                headers: &parts.headers,
+                peer,
+                body: bytes,
+                owns_key,
+                request_id: &request_id,
+            },
         )
         .await;
     };
@@ -296,10 +299,20 @@ async fn proxy(
     let Some(held) = Held::take(&state.held, size as u64, config.server.max_held_bytes.0) else {
         return with_request_id(busy(config.queue.retry_after.0), &request_id);
     };
-    generate(
-        state, config, parts, peer, dialect, body, size, held, identity, model, owns_key,
+    generate(GenerateRequest {
+        state,
+        config,
+        parts,
+        peer,
+        dialect,
+        body,
+        size,
+        held,
+        identity,
+        model,
+        owns_key,
         request_id,
-    )
+    })
     .await
 }
 

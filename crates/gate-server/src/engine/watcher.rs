@@ -3,118 +3,136 @@
 
 use super::*;
 
-/// Watches one backend's health and shape, reporting readiness, outages,
-/// and restarts to the engine. A restart is recognized by the server's task
-/// ids going backwards or its shape changing, not by a single missed probe.
-#[allow(clippy::too_many_arguments)]
-pub async fn watch_upstream(
-    backend: BackendId,
-    server: Server,
-    handle: Handle,
-    interval: Duration,
-    health: watch::Sender<Health>,
-    measurer: watch::Sender<Measurer>,
-    incremental: bool,
-    store: Option<SnapshotStore>,
-) {
-    // The model identity whose snapshot index was last loaded. Loading reads
-    // and reconciles the directory, so it happens here, off the engine.
-    let mut indexed: Option<String> = None;
-    let mut ready_before = false;
-    let mut last_info: Option<ServerInfo> = None;
-    let mut last_task: Option<i64> = None;
-    let mut down_polls = 0u32;
-    loop {
-        let mut state = server.health().await;
-        if state == Health::Ready {
-            match server.info().await {
-                Ok(mut info) => {
-                    // The weights come from a second, best-effort request: a
-                    // poll where it failed is not a different server.
-                    if info.weights.is_none() {
-                        info.weights = last_info.as_ref().and_then(|last| last.weights.clone());
-                    }
-                    let slots = server.slots().await.unwrap_or_default();
-                    let task = slots
-                        .iter()
-                        .filter_map(|view| view.task.filter(|task| *task >= 0))
-                        .max();
-                    // Task ids only grow during a server's life, and a slot
-                    // keeps its last one; after a restart every slot starts
-                    // over with none, even with the same flags and model.
-                    let went_backwards =
-                        matches!((last_task, task), (Some(before), Some(now)) if now < before);
-                    let forgot = last_task.is_some() && task.is_none() && !slots.is_empty();
-                    let blind_restart = (slots.is_empty() && down_polls >= 2) || forgot;
-                    let changed = last_info.as_ref() != Some(&info);
-                    if !ready_before || changed || went_backwards || blind_restart || down_polls > 0
-                    {
-                        let capabilities = server.capabilities().await;
-                        let boundaries = if incremental
-                            && capabilities.tokenize
-                            && capabilities.apply_template
+/// Parameters for watching one backend's health, shape, and snapshot index.
+pub struct Watcher {
+    pub backend: BackendId,
+    pub server: Server,
+    pub handle: Handle,
+    pub interval: Duration,
+    pub health: watch::Sender<Health>,
+    pub measurer: watch::Sender<Measurer>,
+    pub incremental: bool,
+    pub store: Option<SnapshotStore>,
+}
+
+impl Watcher {
+    /// Watches one backend's health and shape, reporting readiness, outages,
+    /// and restarts to the engine. A restart is recognized by the server's task
+    /// ids going backwards or its shape changing, not by a single missed probe.
+    pub async fn run(self) {
+        let Self {
+            backend,
+            server,
+            handle,
+            interval,
+            health,
+            measurer,
+            incremental,
+            store,
+        } = self;
+        // The model identity whose snapshot index was last loaded. Loading reads
+        // and reconciles the directory, so it happens here, off the engine.
+        let mut indexed: Option<String> = None;
+        let mut ready_before = false;
+        let mut last_info: Option<ServerInfo> = None;
+        let mut last_task: Option<i64> = None;
+        let mut down_polls = 0u32;
+        loop {
+            let mut state = server.health().await;
+            if state == Health::Ready {
+                match server.info().await {
+                    Ok(mut info) => {
+                        // The weights come from a second, best-effort request: a
+                        // poll where it failed is not a different server.
+                        if info.weights.is_none() {
+                            info.weights = last_info.as_ref().and_then(|last| last.weights.clone());
+                        }
+                        let slots = server.slots().await.unwrap_or_default();
+                        let task = slots
+                            .iter()
+                            .filter_map(|view| view.task.filter(|task| *task >= 0))
+                            .max();
+                        // Task ids only grow during a server's life, and a slot
+                        // keeps its last one; after a restart every slot starts
+                        // over with none, even with the same flags and model.
+                        let went_backwards =
+                            matches!((last_task, task), (Some(before), Some(now)) if now < before);
+                        let forgot = last_task.is_some() && task.is_none() && !slots.is_empty();
+                        let blind_restart = (slots.is_empty() && down_polls >= 2) || forgot;
+                        let changed = last_info.as_ref() != Some(&info);
+                        if !ready_before
+                            || changed
+                            || went_backwards
+                            || blind_restart
+                            || down_polls > 0
                         {
-                            Boundaries::learn(&server)
-                                .await
-                                .ok()
-                                .flatten()
-                                .map(Arc::new)
-                        } else {
-                            None
-                        };
-                        let namespace = namespace(&info);
-                        let loaded = match &store {
-                            Some(store) if indexed.as_deref() != Some(namespace.as_str()) => {
-                                let (store, wanted) = (store.clone(), namespace.clone());
-                                let loaded =
-                                    tokio::task::spawn_blocking(move || store.load(&wanted))
-                                        .await
-                                        .ok();
-                                if loaded.is_some() {
-                                    indexed = Some(namespace.clone());
+                            let capabilities = server.capabilities().await;
+                            let boundaries = if incremental
+                                && capabilities.tokenize
+                                && capabilities.apply_template
+                            {
+                                Boundaries::learn(&server)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(Arc::new)
+                            } else {
+                                None
+                            };
+                            let namespace = namespace(&info);
+                            let loaded = match &store {
+                                Some(store) if indexed.as_deref() != Some(namespace.as_str()) => {
+                                    let (store, wanted) = (store.clone(), namespace.clone());
+                                    let loaded =
+                                        tokio::task::spawn_blocking(move || store.load(&wanted))
+                                            .await
+                                            .ok();
+                                    if loaded.is_some() {
+                                        indexed = Some(namespace.clone());
+                                    }
+                                    loaded
                                 }
-                                loaded
-                            }
-                            _ => None,
-                        };
-                        measurer.send_modify(|measurer| {
-                            measurer.set_capabilities(capabilities);
-                            measurer.set_namespace(namespace);
-                            measurer.set_boundaries(boundaries);
-                        });
-                        handle.upstream(
-                            backend,
-                            Upstream::Ready(Box::new(Ready {
-                                info: info.clone(),
-                                capabilities,
-                                slots,
-                                restarted: ready_before
-                                    && (changed || went_backwards || blind_restart),
-                                loaded,
-                            })),
-                        );
-                    } else {
-                        handle.upstream(backend, Upstream::Alive);
+                                _ => None,
+                            };
+                            measurer.send_modify(|measurer| {
+                                measurer.set_capabilities(capabilities);
+                                measurer.set_namespace(namespace);
+                                measurer.set_boundaries(boundaries);
+                            });
+                            handle.upstream(
+                                backend,
+                                Upstream::Ready(Box::new(Ready {
+                                    info: info.clone(),
+                                    capabilities,
+                                    slots,
+                                    restarted: ready_before
+                                        && (changed || went_backwards || blind_restart),
+                                    loaded,
+                                })),
+                            );
+                        } else {
+                            handle.upstream(backend, Upstream::Alive);
+                        }
+                        ready_before = true;
+                        last_info = Some(info);
+                        // A restart seen once is not seen again on the next poll.
+                        if task.is_some() || forgot {
+                            last_task = task;
+                        }
+                        down_polls = 0;
                     }
-                    ready_before = true;
-                    last_info = Some(info);
-                    // A restart seen once is not seen again on the next poll.
-                    if task.is_some() || forgot {
-                        last_task = task;
-                    }
-                    down_polls = 0;
+                    Err(_) => state = Health::Down,
                 }
-                Err(_) => state = Health::Down,
             }
-        }
-        if state != Health::Ready {
-            down_polls = down_polls.saturating_add(1);
-            if down_polls == 1 && ready_before {
-                handle.upstream(backend, Upstream::Down);
+            if state != Health::Ready {
+                down_polls = down_polls.saturating_add(1);
+                if down_polls == 1 && ready_before {
+                    handle.upstream(backend, Upstream::Down);
+                }
             }
+            health.send_replace(state);
+            tokio::time::sleep(interval).await;
         }
-        health.send_replace(state);
-        tokio::time::sleep(interval).await;
     }
 }
 
