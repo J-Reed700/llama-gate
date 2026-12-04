@@ -75,7 +75,7 @@ impl Engine {
         // request waits more than once).
         metrics.observe(Timing::QueueTime, report.queue_ms as f64 / 1000.0);
         metrics.observe(Timing::Measure, report.measure_ms as f64 / 1000.0);
-        let stats = self.clients.entry(report.client.clone()).or_default();
+        let stats = self.client_stats_mut(&report.client);
         stats.requests += 1;
         stats.prompt_tokens += report.prompt;
         stats.cached_tokens += report.cached.unwrap_or(0);
@@ -114,13 +114,14 @@ impl Engine {
     }
 }
 
-/// The HTTP status a refusal is answered with.
-pub(super) fn rejection_status(rejection: &Rejection) -> u16 {
+/// The canonical HTTP status a refusal is answered with.
+pub(crate) fn rejection_status(rejection: &Rejection) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
     match rejection {
-        Rejection::TooLarge { .. } => 400,
-        Rejection::Timeout { .. } | Rejection::QueueFull { .. } => 429,
-        Rejection::UnknownClass => 500,
-        Rejection::Unavailable { .. } | Rejection::ShuttingDown => 503,
+        Rejection::TooLarge { .. } => StatusCode::BAD_REQUEST,
+        Rejection::Timeout { .. } | Rejection::QueueFull { .. } => StatusCode::TOO_MANY_REQUESTS,
+        Rejection::UnknownClass => StatusCode::INTERNAL_SERVER_ERROR,
+        Rejection::Unavailable { .. } | Rejection::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -229,5 +230,28 @@ mod tests {
             rendered.contains("llama_gate_prefix_cache_hits_total 1"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn client_stats_are_capped_against_unbounded_identities() {
+        let config = Arc::new(Config::from_toml("").unwrap());
+        let (mut engine, _handle) = Engine::new(
+            config,
+            Vec::new(),
+            Arc::new(Models::default()),
+            Policies::default(),
+        );
+        let overflow = 25usize;
+        for index in 0..(crate::clients::MAX_CLIENTS + overflow) {
+            let mut report = base_report();
+            report.client = Arc::from(format!("custom-client-{index}"));
+            engine.record(report);
+        }
+        assert_eq!(engine.clients.len(), crate::clients::MAX_CLIENTS + 1);
+        let other = engine
+            .clients
+            .get(crate::clients::OVERFLOW_CLIENT)
+            .expect("overflow bucket");
+        assert_eq!(other.requests, overflow as u64);
     }
 }

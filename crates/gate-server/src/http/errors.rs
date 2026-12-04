@@ -4,43 +4,36 @@ use super::*;
 
 /// Status, error type, and message for a refusal.
 pub(super) fn describe(rejection: &Rejection) -> (StatusCode, &'static str, String) {
-    match rejection {
+    let status = crate::engine::rejection_status(rejection);
+    let (kind, message) = match rejection {
         Rejection::TooLarge { prompt, limit } => (
-            StatusCode::BAD_REQUEST,
             "invalid_request_error",
             format!(
                 "the request needs {prompt} prompt tokens, but the server's context holds {limit}"
             ),
         ),
         Rejection::Timeout { waited } => (
-            StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             format!("no slot became free within {}s", waited / 1000),
         ),
         Rejection::QueueFull { queued } => (
-            StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             format!("this client already has {queued} requests waiting"),
         ),
         Rejection::UnknownClass => (
-            StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "the request was assigned to an unknown class".into(),
         ),
         Rejection::Unavailable { waited } => (
-            StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             format!(
                 "no server for this model was available within {}s",
                 waited / 1000
             ),
         ),
-        Rejection::ShuttingDown => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "llama-gate is shutting down".into(),
-        ),
-    }
+        Rejection::ShuttingDown => ("server_error", "llama-gate is shutting down".into()),
+    };
+    (status, kind, message)
 }
 
 pub(super) fn refusal(rejection: &Rejection, retry_after: Duration) -> Response {

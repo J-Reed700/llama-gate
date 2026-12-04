@@ -2,13 +2,23 @@
 //!
 //! Defaults suit a single llama.cpp server with a unified KV cache. Run
 //! `llama-gate --print-config` for a complete, commented file.
+mod secret;
+mod validate;
+
+pub use secret::Secret;
+pub use validate::ConfigError;
+
 use crate::units::{Size, Span};
 use ipnet::IpNet;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Minimum allowed `queue.tick` interval in milliseconds (enforced by both
+/// config validation and the engine tick loop).
+pub const MIN_QUEUE_TICK_MS: u64 = 10;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -192,17 +202,19 @@ pub struct AdmissionConfig {
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
+        let measurer = gate_llama::MeasurerConfig::default();
+        let cache = gate_llama::TokenCache::default();
         Self {
             default_generation: 32_768,
             max_generation: 0,
             min_generation: 256,
             enforce_generation: true,
-            media_tokens: 4096,
-            bytes_per_token: 2.0,
-            prefix_block: 64,
+            media_tokens: measurer.media_tokens,
+            bytes_per_token: measurer.bytes_per_token,
+            prefix_block: measurer.block,
             incremental: true,
-            token_cache: 4 << 20,
-            verify_every: 32,
+            token_cache: cache.capacity(),
+            verify_every: cache.verify_every(),
         }
     }
 }
@@ -251,7 +263,7 @@ impl Default for QueueConfig {
             keepalive_after: Span::secs(5),
             keepalive_interval: Span::secs(15),
             retry_after: Span::secs(5),
-            tick: Span(std::time::Duration::from_millis(500)),
+            tick: Span(Duration::from_millis(500)),
             max_preemptions: 3,
         }
     }
@@ -321,15 +333,16 @@ pub struct EvictionConfig {
 
 impl Default for EvictionConfig {
     fn default() -> Self {
+        let core = gate_core::EvictionPolicy::default();
         Self {
             mode: EvictionMode::Swap,
             victim: VictimKind::LeastRecentlyUsed,
             directory: None,
-            budget: Size(32 << 30),
-            min_snapshot_tokens: 4096,
-            min_restore_gain: 2048,
-            partial_reuse: true,
-            retry: Span::secs(5),
+            budget: Size(core.snapshot_budget),
+            min_snapshot_tokens: core.min_snapshot_tokens,
+            min_restore_gain: core.min_restore_gain,
+            partial_reuse: core.partial,
+            retry: Span(Duration::from_millis(core.retry_after)),
         }
     }
 }
@@ -452,92 +465,6 @@ pub struct KeyConfig {
     pub class: Option<String>,
 }
 
-/// A key, given as `"plain-text"`, `"sha256:<hex digest>"`, or `"env:VAR"`
-/// (read from the environment). Only its SHA-256 digest is kept.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret {
-    digest: [u8; 32],
-    /// The key itself when it is needed (to send upstream) and was given.
-    plain: Option<String>,
-}
-
-impl Secret {
-    pub fn new(key: &str) -> Self {
-        Self {
-            digest: Sha256::digest(key.as_bytes()).into(),
-            plain: Some(key.to_owned()),
-        }
-    }
-
-    pub fn parse(text: &str) -> Result<Self, String> {
-        if let Some(hex) = text.strip_prefix("sha256:") {
-            let bytes: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .map(|index| u8::from_str_radix(hex.get(index..index + 2).unwrap_or("zz"), 16))
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("invalid sha256 digest {hex:?}"))?;
-            let digest: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| "a sha256 digest has 64 hex digits".to_owned())?;
-            return Ok(Self {
-                digest,
-                plain: None,
-            });
-        }
-        if let Some(variable) = text.strip_prefix("env:") {
-            let value = std::env::var(variable)
-                .map_err(|_| format!("environment variable {variable} is not set"))?;
-            return Ok(Self::new(&value));
-        }
-        if text.is_empty() {
-            return Err("a key cannot be empty".into());
-        }
-        Ok(Self::new(text))
-    }
-
-    /// Whether `presented` is this key, compared in constant time.
-    pub fn matches(&self, presented: &str) -> bool {
-        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        digest
-            .iter()
-            .zip(self.digest.iter())
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
-    }
-
-    /// The key itself, when it was given rather than its digest.
-    pub fn reveal(&self) -> Option<&str> {
-        self.plain.as_deref()
-    }
-
-    fn hex(&self) -> String {
-        self.digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Secret(sha256:{}…)", &self.hex()[..8])
-    }
-}
-
-impl<'de> Deserialize<'de> for Secret {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Secret::parse(&text).map_err(serde::de::Error::custom)
-    }
-}
-
-impl Serialize for Secret {
-    /// Keys are never printed back, only their digests.
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("sha256:{}", self.hex()))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogFormat {
@@ -576,8 +503,9 @@ impl Default for ObserveConfig {
 }
 
 impl Config {
-    pub fn from_toml(text: &str) -> Result<Self, String> {
-        let mut config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let mut config: Config =
+            toml::from_str(text).map_err(|error| ConfigError::Parse(error.to_string()))?;
         config.normalize();
         config.validate()?;
         Ok(config)
@@ -589,6 +517,118 @@ impl Config {
             self.classes
                 .insert("standard".into(), ClassConfig::default());
         }
+    }
+
+    /// Returns a copy of `self` with ONLY hot-reloadable fields (and `[kv]`,
+    /// which applies as backends next reconnect) updated from `next`. Every
+    /// startup-immutable field keeps its live running value so status reports
+    /// stay truthful and subsequent reloads diff against the true running
+    /// configuration.
+    pub fn apply_reload_onto(&self, next: Config) -> Config {
+        let Config {
+            server,
+            backends: _restart_only_backends,
+            kv,
+            admission,
+            queue,
+            eviction,
+            classes,
+            clients,
+            auth,
+            observe,
+        } = next;
+
+        let ServerConfig {
+            listen: _,
+            upstream: _,
+            mode: _,
+            max_body,
+            body_timeout,
+            header_timeout: _,
+            max_held_bytes,
+            max_connections: _,
+            drain: _,
+            strip_request_headers,
+            allow_slot_actions,
+            health_interval: _,
+            upstream_wait,
+            default_model: _,
+        } = server;
+
+        let AdmissionConfig {
+            default_generation,
+            max_generation,
+            min_generation,
+            enforce_generation,
+            media_tokens: _,
+            bytes_per_token: _,
+            prefix_block: _,
+            incremental: _,
+            token_cache: _,
+            verify_every: _,
+        } = admission;
+
+        let QueueConfig {
+            order: _,
+            input_weight: _,
+            cached_input_weight: _,
+            output_weight: _,
+            backfill,
+            keepalive_after,
+            keepalive_interval,
+            retry_after,
+            tick: _,
+            max_preemptions,
+        } = queue;
+
+        let EvictionConfig {
+            mode: _,
+            victim: _,
+            directory: _,
+            budget,
+            min_snapshot_tokens,
+            min_restore_gain,
+            partial_reuse,
+            retry,
+        } = eviction;
+
+        let ObserveConfig {
+            path_prefix: _,
+            log_format: _,
+            log_level: _,
+            dashboard: _,
+            access_log,
+            recent,
+        } = observe;
+
+        let mut merged = self.clone();
+        merged.server.max_body = max_body;
+        merged.server.body_timeout = body_timeout;
+        merged.server.max_held_bytes = max_held_bytes;
+        merged.server.strip_request_headers = strip_request_headers;
+        merged.server.allow_slot_actions = allow_slot_actions;
+        merged.server.upstream_wait = upstream_wait;
+        merged.kv = kv;
+        merged.admission.default_generation = default_generation;
+        merged.admission.max_generation = max_generation;
+        merged.admission.min_generation = min_generation;
+        merged.admission.enforce_generation = enforce_generation;
+        merged.queue.backfill = backfill;
+        merged.queue.keepalive_after = keepalive_after;
+        merged.queue.keepalive_interval = keepalive_interval;
+        merged.queue.retry_after = retry_after;
+        merged.queue.max_preemptions = max_preemptions;
+        merged.eviction.budget = budget;
+        merged.eviction.min_snapshot_tokens = min_snapshot_tokens;
+        merged.eviction.min_restore_gain = min_restore_gain;
+        merged.eviction.partial_reuse = partial_reuse;
+        merged.eviction.retry = retry;
+        merged.classes = classes;
+        merged.clients = clients;
+        merged.auth = auth;
+        merged.observe.access_log = access_log;
+        merged.observe.recent = recent;
+        merged
     }
 
     /// The backends to run: those listed, or one at `server.upstream` (with
@@ -613,191 +653,6 @@ impl Config {
             }
         }
         backends
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        let mut problems = Vec::new();
-        let class_exists = |name: &str| self.classes.contains_key(name);
-        if !class_exists(&self.clients.default_class) {
-            problems.push(format!(
-                "clients.default_class {:?} is not a configured class",
-                self.clients.default_class
-            ));
-        }
-        for rule in &self.clients.rules {
-            if rule.name.trim().is_empty() {
-                problems.push("every client rule needs a name".into());
-            }
-            if let Some(class) = &rule.class
-                && !class_exists(class)
-            {
-                problems.push(format!(
-                    "client rule {:?} names unknown class {class:?}",
-                    rule.name
-                ));
-            }
-            if rule.cidrs.is_empty() && rule.hosts.is_empty() && rule.header.is_none() {
-                problems.push(format!("client rule {:?} matches nothing", rule.name));
-            }
-        }
-        for key in &self.auth.keys {
-            if key.client.trim().is_empty() {
-                problems.push("every API key needs a client name".into());
-            }
-            if let Some(class) = &key.class
-                && !class_exists(class)
-            {
-                problems.push(format!(
-                    "API key of {:?} names unknown class {class:?}",
-                    key.client
-                ));
-            }
-        }
-        if self.auth.required && self.auth.keys.is_empty() {
-            problems.push("auth.required needs at least one key in auth.keys".into());
-        }
-        for (name, class) in &self.classes {
-            if !(class.weight > 0.0 && class.weight.is_finite()) {
-                problems.push(format!("class {name:?} needs a positive weight"));
-            }
-        }
-        let backends = self.effective_backends();
-        let mut names = BTreeSet::new();
-        let mut directories = BTreeSet::new();
-        for backend in &backends {
-            if !(backend.url.starts_with("http://") || backend.url.starts_with("https://")) {
-                problems.push(format!(
-                    "backend {:?}: url must be an http:// or https:// URL",
-                    backend.name
-                ));
-            }
-            if !names.insert(backend.name.clone()) {
-                problems.push(format!("backend name {:?} is used twice", backend.name));
-            }
-            if backend
-                .api_key
-                .as_ref()
-                .is_some_and(|key| key.reveal().is_none())
-            {
-                problems.push(format!(
-                    "backend {:?}: api_key is sent to the server, so give the key itself or env:VAR, not a digest",
-                    backend.name
-                ));
-            }
-            // Compared as the filesystem resolves them: two spellings of one
-            // directory are one directory.
-            if let Some(directory) = &backend.snapshots
-                && !directories
-                    .insert(std::fs::canonicalize(directory).unwrap_or_else(|_| directory.clone()))
-            {
-                problems.push(format!(
-                    "snapshot directory {} is shared by two backends; each server needs its own",
-                    directory.display()
-                ));
-            }
-        }
-        if let Some(model) = &self.server.default_model
-            && !backends
-                .iter()
-                .any(|backend| &backend.model == model || backend.aliases.contains(model))
-        {
-            problems.push(format!(
-                "server.default_model {model:?} is not the model of any backend"
-            ));
-        }
-        if self.admission.prefix_block == 0 {
-            problems.push("admission.prefix_block must be at least 1".into());
-        }
-        if self.admission.bytes_per_token.is_nan() || self.admission.bytes_per_token <= 0.0 {
-            problems.push("admission.bytes_per_token must be positive".into());
-        }
-        let prefix = self.observe.path_prefix.trim_end_matches('/');
-        if !prefix.starts_with('/')
-            || prefix.contains("//")
-            || prefix
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '{' | '}' | '*' | '?'))
-        {
-            problems.push(format!(
-                "observe.path_prefix {:?} must be a path like /gate",
-                self.observe.path_prefix
-            ));
-        }
-        for (name, weight) in [
-            ("queue.input_weight", self.queue.input_weight),
-            ("queue.output_weight", self.queue.output_weight),
-        ] {
-            if !(weight.is_finite() && weight >= 0.0) {
-                problems.push(format!("{name} must be a number of at least 0"));
-            }
-        }
-        if let Some(weight) = self.queue.cached_input_weight
-            && !(weight.is_finite() && weight >= 0.0)
-        {
-            problems.push("queue.cached_input_weight must be a number of at least 0".into());
-        }
-        if !(self.queue.input_weight > 0.0 || self.queue.output_weight > 0.0) {
-            problems.push("queue.input_weight and queue.output_weight cannot both be 0".into());
-        }
-        // Zero would poll in a busy loop; anything this fast is a mistake.
-        for (name, every, floor) in [
-            ("server.health_interval", self.server.health_interval.0, 10),
-            (
-                "clients.resolve_interval",
-                self.clients.resolve_interval.0,
-                100,
-            ),
-            ("queue.tick", self.queue.tick.0, 10),
-        ] {
-            if every.as_millis() < floor {
-                problems.push(format!("{name} must be at least {floor} ms"));
-            }
-        }
-        let admission = &self.admission;
-        if admission.max_generation > 0 && admission.default_generation > admission.max_generation {
-            problems
-                .push("admission.default_generation cannot exceed admission.max_generation".into());
-        }
-        if admission.min_generation > admission.default_generation {
-            problems
-                .push("admission.min_generation cannot exceed admission.default_generation".into());
-        }
-        for (name, class) in &self.classes {
-            if let (Some(default), Some(max)) = (class.default_generation, class.max_generation)
-                && default > max
-            {
-                problems.push(format!(
-                    "class {name:?}: default_generation cannot exceed max_generation"
-                ));
-            }
-        }
-        if self.kv.capacity > 0 && self.kv.margin >= self.kv.capacity {
-            problems.push("kv.margin must be smaller than kv.capacity".into());
-        }
-        for backend in &backends {
-            if let (Some(capacity), margin) =
-                (backend.capacity, backend.margin.unwrap_or(self.kv.margin))
-                && capacity > 0
-                && margin >= capacity
-            {
-                problems.push(format!(
-                    "backend {:?}: margin must be smaller than capacity",
-                    backend.name
-                ));
-            }
-        }
-        // Classes and backends are numbered in 16 bits.
-        if self.classes.len() > usize::from(u16::MAX) {
-            problems.push("too many classes".into());
-        }
-        if backends.len() > usize::from(u16::MAX) {
-            problems.push("too many backends".into());
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems.join("; "))
-        }
     }
 
     /// Class names in a stable order; a class's index is its id.
@@ -837,7 +692,8 @@ mod tests {
             snapshots = "/slots"
             "#,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("default_class"), "{error}");
         assert!(error.contains("matches nothing"), "{error}");
         assert!(error.contains("http:// or https://"), "{error}");
@@ -847,7 +703,19 @@ mod tests {
     #[test]
     fn the_shipped_configurations_parse() {
         Config::from_toml(crate::EXAMPLE_CONFIG).unwrap();
-        Config::from_toml(include_str!("../../../deploy/llama-gate.toml")).unwrap();
+        Config::from_toml(include_str!("../../../../deploy/llama-gate.toml")).unwrap();
+    }
+
+    #[test]
+    fn example_config_matches_defaults() {
+        let example = Config::from_toml(crate::EXAMPLE_CONFIG).unwrap();
+        let mut defaults = Config::default();
+        defaults.normalize();
+        assert_eq!(
+            serde_json::to_value(&example).unwrap(),
+            serde_json::to_value(&defaults).unwrap(),
+            "examples/llama-gate.toml drifted from Config::default()"
+        );
     }
 
     #[test]
@@ -894,6 +762,7 @@ mod tests {
             Config::from_toml(toml)
                 .and_then(|config| config.validate())
                 .expect_err(toml)
+                .to_string()
         };
         assert!(refused("[observe]\npath_prefix = \"//\"").contains("path_prefix"));
         assert!(refused("[server]\nhealth_interval = \"0s\"").contains("health_interval"));
@@ -907,6 +776,16 @@ mod tests {
                 .contains("default_generation")
         );
         assert!(
+            refused(&format!("[queue]\ntick = \"{}ms\"", MIN_QUEUE_TICK_MS - 1))
+                .contains("queue.tick")
+        );
+        assert!(
+            Config::from_toml(&format!("[queue]\ntick = \"{MIN_QUEUE_TICK_MS}ms\""))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        assert!(
             Config::from_toml("[observe]\npath_prefix = \"/gate/\"")
                 .unwrap()
                 .validate()
@@ -918,5 +797,69 @@ mod tests {
         .unwrap();
         assert_eq!(tuned.queue.cached_input_weight, Some(0.25));
         assert_eq!(tuned.eviction.victim, VictimKind::CostBenefit);
+    }
+
+    #[test]
+    fn apply_reload_onto_preserves_restart_only_fields_and_updates_hot_ones() {
+        let live = Config::from_toml("").unwrap();
+        let next = Config::from_toml(
+            r#"
+            [server]
+            mode = "observe"
+            health_interval = "5s"
+            max_connections = 64
+            max_body = "8MiB"
+            [admission]
+            incremental = false
+            default_generation = 4096
+            [queue]
+            tick = "2s"
+            max_preemptions = 7
+            [eviction]
+            mode = "discard"
+            min_snapshot_tokens = 8192
+            [observe]
+            dashboard = false
+            recent = 50
+            [kv]
+            margin = 2048
+            [classes.standard]
+            [classes.vip]
+            priority = 10
+            "#,
+        )
+        .unwrap();
+
+        let merged = live.apply_reload_onto(next.clone());
+
+        // Restart-only fields stay pinned to the live startup values.
+        assert_eq!(merged.server.mode, live.server.mode);
+        assert_eq!(
+            merged.server.health_interval.0,
+            live.server.health_interval.0
+        );
+        assert_eq!(merged.server.max_connections, live.server.max_connections);
+        assert_eq!(merged.admission.incremental, live.admission.incremental);
+        assert_eq!(merged.queue.tick.0, live.queue.tick.0);
+        assert_eq!(merged.eviction.mode, live.eviction.mode);
+        assert_eq!(merged.observe.dashboard, live.observe.dashboard);
+
+        // Hot-reloadable fields (and [kv]) take the new values.
+        assert_eq!(merged.server.max_body.0, next.server.max_body.0);
+        assert_eq!(merged.admission.default_generation, 4096);
+        assert_eq!(merged.queue.max_preemptions, 7);
+        assert_eq!(merged.eviction.min_snapshot_tokens, 8192);
+        assert_eq!(merged.observe.recent, 50);
+        assert_eq!(merged.kv.margin, 2048);
+        assert!(merged.classes.contains_key("vip"));
+
+        // A second reload against the same file still sees every restart-only diff.
+        let notes = crate::engine::restart_notes(&merged, &next).join("\n");
+        assert!(notes.contains("admission.incremental"), "{notes}");
+        assert!(notes.contains("server.mode"), "{notes}");
+        assert!(notes.contains("queue.tick"), "{notes}");
+        assert!(notes.contains("eviction.mode"), "{notes}");
+        assert!(notes.contains("observe.dashboard"), "{notes}");
+        assert!(!notes.contains("[kv]"), "kv already staged: {notes}");
     }
 }

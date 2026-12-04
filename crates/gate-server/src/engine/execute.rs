@@ -15,282 +15,286 @@ impl Engine {
                 generation,
                 exclusive,
                 reuse,
-            } => {
-                let Some(waiter) = self.waiting.remove(&ticket) else {
-                    return Some(Event::Withdrawn {
-                        ticket,
-                        relayed: Some(0),
-                        now,
-                    });
-                };
-                let waited = waiter.since.elapsed();
-                self.metrics.count(
-                    "llama_gate_dispatches_total",
-                    labels(&[("class", &waiter.class)]),
-                    1,
-                );
-                let backend = self.name(slot.backend);
-                info!(
-                    %ticket,
-                    client = %waiter.client,
-                    class = %waiter.class,
-                    dialect = waiter.dialect,
-                    backend,
-                    slot = slot.index,
-                    need = waiter.need,
-                    generation,
-                    reuse,
-                    waited_ms = waited.as_millis() as u64,
-                    "dispatch"
-                );
-                self.emit(json!({
-                    "type": "dispatch", "ticket": ticket, "client": waiter.client,
-                    "class": waiter.class, "model": self.model_of(slot.backend),
-                    "backend": backend, "slot": slot.index,
-                    "need": waiter.need, "generation": generation, "reuse": reuse,
-                    "waited_ms": waited.as_millis() as u64,
-                }));
-                waiter.control.dispatched();
-                let grant = Grant::Run {
-                    slot,
-                    generation,
-                    exclusive,
-                    reuse,
-                };
-                if waiter.reply.send(grant).is_err() {
-                    // The client left between being scheduled and being told.
-                    return Some(Event::Withdrawn {
-                        ticket,
-                        relayed: Some(0),
-                        now,
-                    });
-                }
-                self.running.insert(
-                    ticket,
-                    Runner {
-                        client: waiter.client,
-                        client_id: waiter.client_id,
-                        class: waiter.class,
-                        dialect: waiter.dialect,
-                        need: waiter.need,
-                        control: waiter.control,
-                    },
-                );
-            }
+            } => self.exec_dispatch(ticket, slot, generation, exclusive, reuse, now),
             Command::Reject { ticket, rejection } => {
-                if let Some(waiter) = self.waiting.remove(&ticket) {
-                    let reason = rejection_reason(&rejection);
-                    self.metrics.count(
-                        "llama_gate_rejections_total",
-                        labels(&[("class", &waiter.class), ("reason", reason)]),
-                        1,
-                    );
-                    warn!(%ticket, client = %waiter.client, class = %waiter.class, reason, "request refused");
-                    self.emit(json!({
-                        "type": "reject", "ticket": ticket, "client": waiter.client,
-                        "class": waiter.class, "reason": reason,
-                        "status": rejection_status(&rejection),
-                    }));
-                    let _ = waiter.reply.send(Grant::Refused(rejection));
-                }
+                self.exec_reject(ticket, rejection);
+                None
             }
             Command::Evict { slot, save, op } => {
-                let (server, store, sender, clock) = self.tools(slot.backend)?;
-                let backend = self.name(slot.backend);
-                let isolated_slots = self.has_isolated_slots(slot.backend);
-                tokio::spawn(async move {
-                    let (outcome, detail) = evict(
-                        &server,
-                        &store,
-                        &sender,
-                        &backend,
-                        slot,
-                        save,
-                        isolated_slots,
-                    )
-                    .await;
-                    let _ = sender.send(Message::Outcome {
-                        event: Event::Evicted {
-                            slot,
-                            op,
-                            outcome,
-                            now: clock.now(),
-                        },
-                        detail: Some(detail),
-                    });
-                });
+                self.exec_evict(slot, save, op);
+                None
             }
             Command::Save { slot, snapshot, op } => {
-                let (server, store, sender, clock) = self.tools(slot.backend)?;
-                let backend = self.name(slot.backend);
-                tokio::spawn(async move {
-                    let started = Instant::now();
-                    let outcome = match server
-                        .save(slot.index, &SnapshotStore::filename(snapshot))
-                        .await
-                    {
-                        Ok(report) if report.tokens == Some(0) => {
-                            cleared_behind(&backend);
-                            if let Some(store) = store {
-                                tokio::task::spawn_blocking(move || store.delete(snapshot));
-                            }
-                            SaveOutcome::Failed
-                        }
-                        Ok(report) => SaveOutcome::Saved {
-                            bytes: report.bytes.max(1),
-                            tokens: report.tokens.unwrap_or(0),
-                        },
-                        Err(ServerError::Unsupported(reason)) => {
-                            let _ = sender.send(Message::SwapUnsupported(slot.backend, reason));
-                            SaveOutcome::Failed
-                        }
-                        Err(error) => {
-                            warn!(backend, slot = slot.index, %error, "saving the shared context failed; its unshared part will be lost");
-                            SaveOutcome::Failed
-                        }
-                    };
-                    let millis = started.elapsed().as_millis() as u64;
-                    let detail = match outcome {
-                        SaveOutcome::Saved { bytes, tokens } => {
-                            info!(
-                                backend,
-                                slot = slot.index,
-                                snapshot = snapshot.0,
-                                tokens,
-                                bytes,
-                                millis,
-                                "saved a context before reusing its shared part"
-                            );
-                            json!({"type": "save", "backend": backend, "slot": slot.index, "outcome": "saved", "tokens": tokens, "bytes": bytes, "ms": millis})
-                        }
-                        SaveOutcome::Failed => {
-                            json!({"type": "save", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis})
-                        }
-                    };
-                    let _ = sender.send(Message::Outcome {
-                        event: Event::Saved {
-                            slot,
-                            op,
-                            outcome,
-                            now: clock.now(),
-                        },
-                        detail: Some(detail),
-                    });
-                });
+                self.exec_save(slot, snapshot, op);
+                None
             }
             Command::Restore { slot, snapshot, op } => {
-                let (server, _, sender, clock) = self.tools(slot.backend)?;
-                let backend = self.name(slot.backend);
-                tokio::spawn(async move {
-                    let started = Instant::now();
-                    let result = server
-                        .restore(slot.index, &SnapshotStore::filename(snapshot))
-                        .await;
-                    let millis = started.elapsed().as_millis() as u64;
-                    let (outcome, detail) = match result {
-                        Ok(report) if report.tokens == Some(0) => {
-                            warn!(
-                                backend,
-                                slot = slot.index,
-                                snapshot = snapshot.0,
-                                "the snapshot held nothing; it is forgotten"
-                            );
-                            (
-                                RestoreOutcome::Failed,
-                                json!({"type": "restore", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis}),
-                            )
-                        }
-                        Ok(report) => {
-                            let tokens = report.tokens.unwrap_or(0);
-                            info!(
-                                backend,
-                                slot = slot.index,
-                                snapshot = snapshot.0,
-                                tokens,
-                                millis,
-                                "restored context"
-                            );
-                            (
-                                RestoreOutcome::Restored { tokens },
-                                json!({"type": "restore", "backend": backend, "slot": slot.index, "outcome": "restored", "tokens": tokens, "ms": millis}),
-                            )
-                        }
-                        Err(error) => {
-                            warn!(backend, slot = slot.index, snapshot = snapshot.0, %error, "restore failed; the slot will be cleared and the context recomputed");
-                            (
-                                RestoreOutcome::Failed,
-                                json!({"type": "restore", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis}),
-                            )
-                        }
-                    };
-                    let _ = sender.send(Message::Outcome {
-                        event: Event::Restored {
-                            slot,
-                            op,
-                            outcome,
-                            now: clock.now(),
-                        },
-                        detail: Some(detail),
-                    });
-                });
+                self.exec_restore(slot, snapshot, op);
+                None
             }
             Command::Preempt {
                 ticket,
                 slot,
                 save,
                 op,
-            } => return self.preempt(ticket, slot, save, op),
+            } => self.exec_preempt(ticket, slot, save, op),
             Command::Forget { backend, snapshot } => {
-                if let Some(store) = self
-                    .backends
-                    .get(usize::from(backend.0))
-                    .and_then(|state| state.store.clone())
-                {
-                    tokio::task::spawn_blocking(move || store.delete(snapshot));
-                }
+                self.exec_forget(backend, snapshot);
+                None
             }
             Command::IndexChanged { backend } => {
                 self.dirty.insert(backend);
+                None
             }
-            Command::Notice(Notice::PartialReuseIneffective { backend }) => {
-                let message = format!(
-                    "backend {}: its model did not reuse contexts that share only part of a prompt (it cannot rewind to them), so they are no longer offered there",
-                    self.name(backend)
-                );
-                warn!("{message}");
-                self.emit(json!({"type": "notice", "message": message}));
-            }
-            Command::Notice(Notice::Overran {
-                backend,
-                ticket,
-                reserved,
-                resident,
-            }) => {
-                let name = self.name(backend);
-                warn!(
-                    backend = name,
-                    %ticket,
-                    reserved,
-                    resident,
-                    "a context finished larger than its reservation; later reservations on this backend carry the excess"
-                );
-                self.metrics.count(
-                    "llama_gate_overruns_total",
-                    labels(&[("backend", &name)]),
-                    1,
-                );
-                self.emit(json!({
-                    "type": "notice",
-                    "message": format!("backend {name}: request {ticket} held {resident} tokens against {reserved} reserved"),
-                }));
+            Command::Notice(notice) => {
+                self.exec_notice(notice);
+                None
             }
         }
+    }
+
+    fn exec_dispatch(
+        &mut self,
+        ticket: TicketId,
+        slot: SlotId,
+        generation: Tokens,
+        exclusive: bool,
+        reuse: Tokens,
+        now: Millis,
+    ) -> Option<Event> {
+        let Some(waiter) = self.waiting.remove(&ticket) else {
+            return Some(Event::Withdrawn {
+                ticket,
+                relayed: Some(0),
+                now,
+            });
+        };
+        let waited = waiter.since.elapsed();
+        self.metrics.count(
+            "llama_gate_dispatches_total",
+            labels(&[("class", &waiter.class)]),
+            1,
+        );
+        let backend = self.name(slot.backend);
+        info!(
+            %ticket,
+            client = %waiter.client,
+            class = %waiter.class,
+            dialect = waiter.dialect,
+            backend,
+            slot = slot.index,
+            need = waiter.need,
+            generation,
+            reuse,
+            waited_ms = waited.as_millis() as u64,
+            "dispatch"
+        );
+        self.emit(json!({
+            "type": "dispatch", "ticket": ticket, "client": waiter.client,
+            "class": waiter.class, "model": self.model_of(slot.backend),
+            "backend": backend, "slot": slot.index,
+            "need": waiter.need, "generation": generation, "reuse": reuse,
+            "waited_ms": waited.as_millis() as u64,
+        }));
+        waiter.control.dispatched();
+        let grant = Grant::Run {
+            slot,
+            generation,
+            exclusive,
+        };
+        if waiter.reply.send(grant).is_err() {
+            // The client left between being scheduled and being told.
+            return Some(Event::Withdrawn {
+                ticket,
+                relayed: Some(0),
+                now,
+            });
+        }
+        self.running.insert(
+            ticket,
+            Runner {
+                client: waiter.client,
+                client_id: waiter.client_id,
+                class: waiter.class,
+                dialect: waiter.dialect,
+                need: waiter.need,
+                control: waiter.control,
+            },
+        );
         None
+    }
+
+    fn exec_reject(&mut self, ticket: TicketId, rejection: Rejection) {
+        let Some(waiter) = self.waiting.remove(&ticket) else {
+            return;
+        };
+        let reason = rejection_reason(&rejection);
+        self.metrics.count(
+            "llama_gate_rejections_total",
+            labels(&[("class", &waiter.class), ("reason", reason)]),
+            1,
+        );
+        warn!(%ticket, client = %waiter.client, class = %waiter.class, reason, "request refused");
+        self.emit(json!({
+            "type": "reject", "ticket": ticket, "client": waiter.client,
+            "class": waiter.class, "reason": reason,
+            "status": rejection_status(&rejection).as_u16(),
+        }));
+        let _ = waiter.reply.send(Grant::Refused(rejection));
+    }
+
+    fn exec_evict(&self, slot: SlotId, save: Option<SnapshotId>, op: gate_core::OpId) {
+        let Some((server, store, sender, clock)) = self.tools(slot.backend) else {
+            return;
+        };
+        let backend = self.name(slot.backend);
+        let isolated_slots = self.has_isolated_slots(slot.backend);
+        tokio::spawn(async move {
+            let (outcome, detail) = evict(
+                &server,
+                &store,
+                &sender,
+                &backend,
+                slot,
+                save,
+                isolated_slots,
+            )
+            .await;
+            let _ = sender.send(Message::Outcome {
+                event: Event::Evicted {
+                    slot,
+                    op,
+                    outcome,
+                    now: clock.now(),
+                },
+                detail: Some(detail),
+            });
+        });
+    }
+
+    fn exec_save(&self, slot: SlotId, snapshot: SnapshotId, op: gate_core::OpId) {
+        let Some((server, store, sender, clock)) = self.tools(slot.backend) else {
+            return;
+        };
+        let backend = self.name(slot.backend);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let outcome = match server
+                .save(slot.index, &SnapshotStore::filename(snapshot))
+                .await
+            {
+                Ok(report) if report.tokens == Some(0) => {
+                    let _ = sender.send(Message::ClearedBehind(slot.backend));
+                    if let Some(store) = store {
+                        tokio::task::spawn_blocking(move || store.delete(snapshot));
+                    }
+                    SaveOutcome::Failed
+                }
+                Ok(report) => SaveOutcome::Saved {
+                    bytes: report.bytes.max(1),
+                    tokens: report.tokens.unwrap_or(0),
+                },
+                Err(ServerError::Unsupported(reason)) => {
+                    let _ = sender.send(Message::SwapUnsupported(slot.backend, reason));
+                    SaveOutcome::Failed
+                }
+                Err(error) => {
+                    warn!(backend, slot = slot.index, %error, "saving the shared context failed; its unshared part will be lost");
+                    SaveOutcome::Failed
+                }
+            };
+            let millis = started.elapsed().as_millis() as u64;
+            let detail = match outcome {
+                SaveOutcome::Saved { bytes, tokens } => {
+                    info!(
+                        backend,
+                        slot = slot.index,
+                        snapshot = snapshot.0,
+                        tokens,
+                        bytes,
+                        millis,
+                        "saved a context before reusing its shared part"
+                    );
+                    json!({"type": "save", "backend": backend, "slot": slot.index, "outcome": "saved", "tokens": tokens, "bytes": bytes, "ms": millis})
+                }
+                SaveOutcome::Failed => {
+                    json!({"type": "save", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis})
+                }
+            };
+            let _ = sender.send(Message::Outcome {
+                event: Event::Saved {
+                    slot,
+                    op,
+                    outcome,
+                    now: clock.now(),
+                },
+                detail: Some(detail),
+            });
+        });
+    }
+
+    fn exec_restore(&self, slot: SlotId, snapshot: SnapshotId, op: gate_core::OpId) {
+        let Some((server, _, sender, clock)) = self.tools(slot.backend) else {
+            return;
+        };
+        let backend = self.name(slot.backend);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = server
+                .restore(slot.index, &SnapshotStore::filename(snapshot))
+                .await;
+            let millis = started.elapsed().as_millis() as u64;
+            let (outcome, detail) = match result {
+                Ok(report) if report.tokens == Some(0) => {
+                    warn!(
+                        backend,
+                        slot = slot.index,
+                        snapshot = snapshot.0,
+                        "the snapshot held nothing; it is forgotten"
+                    );
+                    (
+                        RestoreOutcome::Failed,
+                        json!({"type": "restore", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis}),
+                    )
+                }
+                Ok(report) => {
+                    let tokens = report.tokens.unwrap_or(0);
+                    info!(
+                        backend,
+                        slot = slot.index,
+                        snapshot = snapshot.0,
+                        tokens,
+                        millis,
+                        "restored context"
+                    );
+                    (
+                        RestoreOutcome::Restored { tokens },
+                        json!({"type": "restore", "backend": backend, "slot": slot.index, "outcome": "restored", "tokens": tokens, "ms": millis}),
+                    )
+                }
+                Err(error) => {
+                    warn!(backend, slot = slot.index, snapshot = snapshot.0, %error, "restore failed; the slot will be cleared and the context recomputed");
+                    (
+                        RestoreOutcome::Failed,
+                        json!({"type": "restore", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis}),
+                    )
+                }
+            };
+            let _ = sender.send(Message::Outcome {
+                event: Event::Restored {
+                    slot,
+                    op,
+                    outcome,
+                    now: clock.now(),
+                },
+                detail: Some(detail),
+            });
+        });
     }
 
     /// Pauses a running request: it goes back in line with a fresh grant
     /// channel, and a task stops it on the server and saves its progress.
-    pub(super) fn preempt(
+    fn exec_preempt(
         &mut self,
         ticket: TicketId,
         slot: SlotId,
@@ -354,6 +358,53 @@ impl Engine {
         None
     }
 
+    fn exec_forget(&self, backend: BackendId, snapshot: SnapshotId) {
+        if let Some(store) = self
+            .backends
+            .get(usize::from(backend.0))
+            .and_then(|state| state.store.clone())
+        {
+            tokio::task::spawn_blocking(move || store.delete(snapshot));
+        }
+    }
+
+    fn exec_notice(&self, notice: Notice) {
+        match notice {
+            Notice::PartialReuseIneffective { backend } => {
+                let message = format!(
+                    "backend {}: its model did not reuse contexts that share only part of a prompt (it cannot rewind to them), so they are no longer offered there",
+                    self.name(backend)
+                );
+                warn!("{message}");
+                self.emit(json!({"type": "notice", "message": message}));
+            }
+            Notice::Overran {
+                backend,
+                ticket,
+                reserved,
+                resident,
+            } => {
+                let name = self.name(backend);
+                warn!(
+                    backend = name,
+                    %ticket,
+                    reserved,
+                    resident,
+                    "a context finished larger than its reservation; later reservations on this backend carry the excess"
+                );
+                self.metrics.count(
+                    "llama_gate_overruns_total",
+                    labels(&[("backend", &name)]),
+                    1,
+                );
+                self.emit(json!({
+                    "type": "notice",
+                    "message": format!("backend {name}: request {ticket} held {resident} tokens against {reserved} reserved"),
+                }));
+            }
+        }
+    }
+
     /// True when each slot on `backend` owns its own KV budget (either split
     /// across slots or single-slot), so an unsupported erase cannot leak KV
     /// cells into another slot's unified pool.
@@ -367,7 +418,7 @@ impl Engine {
             })
     }
 
-    pub(super) fn tools(
+    fn tools(
         &self,
         backend: BackendId,
     ) -> Option<(
@@ -387,7 +438,7 @@ impl Engine {
 }
 
 /// Saves (when asked) and erases a slot, for an eviction or a pause.
-pub(super) async fn evict(
+async fn evict(
     server: &Server,
     store: &Option<SnapshotStore>,
     sender: &mpsc::UnboundedSender<Message>,
@@ -404,7 +455,7 @@ pub(super) async fn evict(
             .await
         {
             Ok(report) if report.tokens == Some(0) => {
-                cleared_behind(backend);
+                let _ = sender.send(Message::ClearedBehind(slot.backend));
                 if let Some(store) = store.clone() {
                     tokio::task::spawn_blocking(move || store.delete(snapshot));
                 }
@@ -470,18 +521,5 @@ pub(super) async fn evict(
                 json!({"type": "evict", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis()}),
             )
         }
-    }
-}
-
-/// A save found empty a slot the gate believed held a context: the server
-/// clears idle slots itself (llama-server's `--cache-idle-slots`, on by
-/// default with its prompt cache). Said once; it recurs with every save.
-pub(super) fn cleared_behind(backend: &str) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        warn!(
-            backend,
-            "the server clears idle slots itself, so the gate cannot save them; start llama-server with --no-cache-idle-slots"
-        );
     }
 }

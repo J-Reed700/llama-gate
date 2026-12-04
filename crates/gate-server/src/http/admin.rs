@@ -3,10 +3,18 @@
 
 use super::*;
 use crate::clients::Caller;
+use crate::engine::ReloadError;
 use axum::extract::Path;
+use std::sync::LazyLock;
 
 /// The dashboard page, compiled into the binary.
 pub(super) const DASHBOARD: &str = include_str!("../../assets/dashboard.html");
+
+/// On-demand demo simulator, loaded only when `?demo` is requested.
+static DASHBOARD_DEMO: LazyLock<String> = LazyLock::new(|| {
+    include_str!("../../assets/dashboard-demo.js")
+        .replace("__GATE_VERSION__", env!("CARGO_PKG_VERSION"))
+});
 
 /// The refusal for a caller without an admin key, when admin keys are
 /// configured.
@@ -27,6 +35,20 @@ pub(super) async fn dashboard() -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         DASHBOARD,
+    )
+        .into_response()
+}
+
+pub(super) async fn dashboard_demo() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        DASHBOARD_DEMO.as_str(),
     )
         .into_response()
 }
@@ -134,31 +156,33 @@ pub(super) async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMa
     }
     match apply_reload(&state).await {
         Ok(notes) => axum::Json(json!({"reloaded": true, "notes": notes})).into_response(),
-        Err(problem) => error(StatusCode::BAD_REQUEST, "invalid_request_error", problem),
+        Err(problem) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            problem.to_string(),
+        ),
     }
 }
 
 /// Reloads the configuration from its file: the engine first, then the
 /// data plane's settings and client rules.
-pub async fn apply_reload(state: &AppState) -> Result<Vec<String>, String> {
+pub async fn apply_reload(state: &AppState) -> Result<Vec<String>, ReloadError> {
     let Some(path) = &state.source else {
-        return Err("the gate was not started from a configuration file".into());
+        return Err(ReloadError::NoSource);
     };
     // One reload at a time: a SIGHUP and a POST together would otherwise
     // leave the engine and the request path on different files.
     let _one_at_a_time = state.reloading.lock().await;
     let text = tokio::fs::read_to_string(path)
         .await
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let mut config = Config::from_toml(&text)?;
+        .map_err(|source| ReloadError::Read {
+            path: path.clone(),
+            source,
+        })?;
+    let parsed = Config::from_toml(&text)?;
     let current = state.live();
-    let mut notes = crate::engine::restart_notes(&current.config, &config);
-    // These are fixed for the gate's life (some may come from the command
-    // line): the notes say when the file asks for others.
-    config.server.listen = current.config.server.listen;
-    config.server.upstream = current.config.server.upstream.clone();
-    config.server.mode = current.config.server.mode;
-    let config = Arc::new(config);
+    let notes = crate::engine::restart_notes(&current.config, &parsed);
+    let config = Arc::new(current.config.apply_reload_onto(parsed));
     // The slow part first (resolving host names), so the engine and the
     // request path switch over at nearly the same moment.
     let identify: Arc<dyn Identify> = if state.custom_identify {
@@ -173,7 +197,7 @@ pub async fn apply_reload(state: &AppState) -> Result<Vec<String>, String> {
         rules.resolve().await;
         Arc::new(rules)
     };
-    notes.extend(state.handle.reconfigure(config.clone()).await?);
+    state.handle.reconfigure(config.clone()).await?;
     state.replace(Live { config, identify });
     Ok(notes)
 }
@@ -215,14 +239,16 @@ pub(super) async fn models(
         let owns_key = state.identify().owns_key(&parts.headers);
         return relay(
             &state,
-            &link,
-            &parts.method,
-            &parts.uri,
-            &parts.headers,
-            peer,
-            Bytes::new(),
-            owns_key,
-            &request_id,
+            Forward {
+                link: &link,
+                method: &parts.method,
+                uri: &parts.uri,
+                headers: &parts.headers,
+                peer,
+                body: Bytes::new(),
+                owns_key,
+                request_id: &request_id,
+            },
         )
         .await;
     }

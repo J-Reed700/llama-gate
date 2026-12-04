@@ -60,7 +60,7 @@ fn load(arguments: &Arguments) -> Result<Config, String> {
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
             Config::from_toml(&text).map_err(|error| format!("{}: {error}", path.display()))?
         }
-        None => Config::from_toml("")?,
+        None => Config::from_toml("").map_err(|error| error.to_string())?,
     };
     if let Some(upstream) = &arguments.upstream {
         config.server.upstream = upstream.clone();
@@ -72,7 +72,7 @@ fn load(arguments: &Arguments) -> Result<Config, String> {
     if let Some(mode) = arguments.mode {
         config.server.mode = mode;
     }
-    config.validate()?;
+    config.validate().map_err(|error| error.to_string())?;
     Ok(config)
 }
 
