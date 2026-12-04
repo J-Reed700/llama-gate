@@ -143,6 +143,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct Entry {
+    namespace: Arc<str>,
     tokens: Arc<[i32]>,
     used: u64,
 }
@@ -170,6 +171,16 @@ impl TokenCache {
             capacity,
             verify_every: verify_every.max(1),
         }
+    }
+
+    /// Maximum cached tokens kept across all namespaces.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Sampling cadence for verifying incremental tokenizations against full ones.
+    pub fn verify_every(&self) -> u64 {
+        self.verify_every
     }
 
     /// Tokenizes a rendered prompt the way the server tokenizes one it is
@@ -233,7 +244,7 @@ impl TokenCache {
         if start < last
             && let Some(key) = keys.last()
         {
-            self.insert(*key, Arc::from(content.as_slice()));
+            self.insert(namespace, *key, Arc::from(content.as_slice()));
         }
         content.extend_from_slice(&rest);
         let mut tokens = boundaries.head.clone();
@@ -262,24 +273,37 @@ impl TokenCache {
     }
 
     fn disabled(&self, namespace: &str) -> bool {
-        self.inner
+        let inner = self
+            .inner
             .lock()
-            .is_ok_and(|inner| inner.models.get(namespace).is_some_and(|(_, off)| *off))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.models.get(namespace).is_some_and(|(_, off)| *off)
     }
 
     fn disable(&self, namespace: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.models.entry(namespace.to_owned()).or_default().1 = true;
-            inner.entries.clear();
-            inner.tokens = 0;
-        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.models.entry(namespace.to_owned()).or_default().1 = true;
+        let mut removed_tokens = 0usize;
+        inner.entries.retain(|_, entry| {
+            if entry.namespace.as_ref() == namespace {
+                removed_tokens += entry.tokens.len();
+                false
+            } else {
+                true
+            }
+        });
+        inner.tokens = inner.tokens.saturating_sub(removed_tokens);
     }
 
     /// Counts an incremental result and says whether to verify it.
     fn due_for_check(&self, namespace: &str) -> bool {
-        let Ok(mut inner) = self.inner.lock() else {
-            return true;
-        };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = &mut inner.models.entry(namespace.to_owned()).or_default().0;
         *count += 1;
         *count <= VERIFY_FIRST || (*count - VERIFY_FIRST).is_multiple_of(self.verify_every)
@@ -287,7 +311,10 @@ impl TokenCache {
 
     /// The cached head reaching furthest: its index among `keys`, and tokens.
     fn longest(&self, keys: &[[u8; 32]]) -> Option<(usize, Arc<[i32]>)> {
-        let mut inner = self.inner.lock().ok()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.clock += 1;
         let clock = inner.clock;
         keys.iter().enumerate().rev().find_map(|(index, key)| {
@@ -297,17 +324,25 @@ impl TokenCache {
         })
     }
 
-    fn insert(&self, key: [u8; 32], tokens: Arc<[i32]>) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
+    fn insert(&self, namespace: &str, key: [u8; 32], tokens: Arc<[i32]>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tokens.len() > self.capacity {
             return;
         }
         inner.clock += 1;
         let used = inner.clock;
         let length = tokens.len();
-        if let Some(previous) = inner.entries.insert(key, Entry { tokens, used }) {
+        if let Some(previous) = inner.entries.insert(
+            key,
+            Entry {
+                namespace: Arc::from(namespace),
+                tokens,
+                used,
+            },
+        ) {
             inner.tokens -= previous.tokens.len();
         }
         inner.tokens += length;
@@ -452,9 +487,53 @@ mod tests {
     #[test]
     fn the_cache_keeps_to_its_capacity() {
         let cache = TokenCache::new(10, 1);
-        cache.insert([1; 32], Arc::from(vec![0; 6]));
-        cache.insert([2; 32], Arc::from(vec![0; 6]));
+        cache.insert("m", [1; 32], Arc::from(vec![0; 6]));
+        cache.insert("m", [2; 32], Arc::from(vec![0; 6]));
         assert!(cache.longest(&[[1; 32]]).is_none(), "the older head went");
         assert!(cache.longest(&[[2; 32]]).is_some());
+    }
+
+    #[tokio::test]
+    async fn disabling_one_model_keeps_other_models_cached() {
+        let work = Arc::new(AtomicUsize::new(0));
+        let server = fake(work.clone()).await;
+        let good = Boundaries::new(&["<|turn|>"], vec![1], vec![]);
+        let bad = Boundaries::new(&["<|turn|>"], vec![7], vec![]);
+        let cache = TokenCache::new(1 << 20, 1_000);
+
+        // Model B populates the cache.
+        let first_b = conversation(20);
+        let b1 = cache
+            .tokenize(&server, Some(&good), "model-b", &first_b)
+            .await
+            .unwrap();
+        assert_eq!(b1.method, Method::Full);
+        assert!(!b1.mismatch);
+
+        // Model A hits a mismatch and gets disabled.
+        let text_a = conversation(20);
+        let a1 = cache
+            .tokenize(&server, Some(&bad), "model-a", &text_a)
+            .await
+            .unwrap();
+        assert!(a1.mismatch);
+        assert!(cache.disabled("model-a"));
+        assert!(!cache.disabled("model-b"));
+
+        // Model B's cached head must still be intact and produce an incremental hit.
+        let second_b = conversation(21);
+        work.store(0, Ordering::SeqCst);
+        let b2 = cache
+            .tokenize(&server, Some(&good), "model-b", &second_b)
+            .await
+            .unwrap();
+        assert_eq!(b2.method, Method::Incremental);
+        assert!(!b2.mismatch);
+        let incremental = work.load(Ordering::SeqCst) - second_b.len();
+        assert!(
+            incremental < 4_000,
+            "model-b cache was wiped: tokenized {incremental} bytes incrementally"
+        );
+        assert_eq!(b2.tokens, server.tokenize(&second_b).await.unwrap());
     }
 }

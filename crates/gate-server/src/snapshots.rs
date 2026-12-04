@@ -127,7 +127,8 @@ impl SnapshotStore {
         })
     }
 
-    pub fn directory(&self) -> &Path {
+    #[cfg(test)]
+    fn directory(&self) -> &Path {
         &self.inner.directory
     }
 

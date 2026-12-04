@@ -214,15 +214,19 @@ pub enum Timing {
 
 impl Metrics {
     pub fn count(&self, name: &'static str, labels: impl Into<String>, by: u64) {
-        if let Ok(mut counters) = self.counters.lock() {
-            *counters.entry((name, labels.into())).or_default() += by;
-        }
+        let mut counters = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *counters.entry((name, labels.into())).or_default() += by;
     }
 
     pub fn set(&self, name: &'static str, labels: impl Into<String>, value: f64) {
-        if let Ok(mut gauges) = self.gauges.lock() {
-            gauges.insert((name, labels.into()), value);
-        }
+        let mut gauges = self
+            .gauges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gauges.insert((name, labels.into()), value);
     }
 
     pub fn observe(&self, timing: Timing, seconds: f64) {
@@ -232,8 +236,16 @@ impl Metrics {
     /// The Prometheus text exposition format.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        let counters = self.counters.lock().map(|c| c.clone()).unwrap_or_default();
-        let gauges = self.gauges.lock().map(|g| g.clone()).unwrap_or_default();
+        let counters = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let gauges = self
+            .gauges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         for (name, kind, help) in CATALOG {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
             let series: Vec<(&String, String)> = if *kind == "counter" {

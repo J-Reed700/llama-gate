@@ -365,6 +365,18 @@ async fn metrics_status_and_the_dashboard_describe_the_gate() {
         .await
         .unwrap();
     assert!(page.contains("llama-gate"));
+    assert!(
+        !page.contains("function Demo("),
+        "production dashboard should not inline the demo simulator"
+    );
+    let demo_js = reqwest::get(format!("{}/gate/demo.js", gate.url))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(demo_js.contains(env!("CARGO_PKG_VERSION")));
+    assert!(!demo_js.contains("__GATE_VERSION__"));
 }
 
 // -------------------------------------------------------------- new ground
@@ -643,6 +655,41 @@ async fn a_reload_applies_new_classes_without_a_restart() {
     assert_eq!(status, 200);
     let status = status_of(&gate).await;
     assert_eq!(status["recent"][0]["class"], "vip", "{status}");
+
+    // Flipping a restart-only field on reload must be noted on every reload
+    // and must never shadow the live startup value reported by /gate/status.
+    std::fs::write(
+        &path,
+        format!("{text}[admission]\nincremental = false\n[classes.standard]\n[classes.vip]\npriority = 5\n"),
+    )
+    .unwrap();
+    for attempt in 1..=2 {
+        let response: Value = reqwest::Client::new()
+            .post(format!("{}/gate/reload", gate.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["reloaded"], true, "attempt {attempt}: {response}");
+        let notes = response["notes"]
+            .as_array()
+            .expect("notes array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            notes.contains("admission.incremental"),
+            "attempt {attempt}: expected admission.incremental restart note, got {notes}"
+        );
+    }
+    let status = status_of(&gate).await;
+    assert_eq!(
+        status["backends"][0]["incremental"], true,
+        "status must report true live startup admission.incremental: {status}"
+    );
 }
 
 #[tokio::test]

@@ -6,12 +6,49 @@
 //! one is given), adds a slot directory for swapping (unless one is given),
 //! and restarts the server if it exits, backing off when it keeps failing.
 use crate::config::{Config, EvictionMode, LayoutKind};
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
+
+/// Why a supervised server launch could not be planned.
+#[derive(Debug)]
+pub enum LauncherError {
+    EmptyCommand,
+    CreateSlotDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    FreePort(std::io::Error),
+}
+
+impl fmt::Display for LauncherError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LauncherError::EmptyCommand => formatter.write_str("no server command given after --"),
+            LauncherError::CreateSlotDir { path, source } => {
+                write!(formatter, "cannot create {}: {source}", path.display())
+            }
+            LauncherError::FreePort(source) => {
+                write!(formatter, "cannot find a free port: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LauncherError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LauncherError::EmptyCommand => None,
+            LauncherError::CreateSlotDir { source, .. } | LauncherError::FreePort(source) => {
+                Some(source)
+            }
+        }
+    }
+}
 
 /// A server to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,10 +66,8 @@ const CACHE_IDLE_SLOTS: &str = "LLAMA_ARG_CACHE_IDLE_SLOTS";
 
 /// Reads the server's command line, completes it, and points `config` at
 /// the server it starts.
-pub fn plan(command: &[String], config: &mut Config) -> Result<Launch, String> {
-    let (program, args) = command
-        .split_first()
-        .ok_or("no server command given after --")?;
+pub fn plan(command: &[String], config: &mut Config) -> Result<Launch, LauncherError> {
+    let (program, args) = command.split_first().ok_or(LauncherError::EmptyCommand)?;
     let mut args = args.to_vec();
     let mut env = Vec::new();
     let port = match value_of(&args, &["--port"]) {
@@ -74,8 +109,12 @@ pub fn plan(command: &[String], config: &mut Config) -> Result<Launch, String> {
                     .directory
                     .clone()
                     .unwrap_or_else(default_slot_directory);
-                std::fs::create_dir_all(&directory)
-                    .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+                std::fs::create_dir_all(&directory).map_err(|source| {
+                    LauncherError::CreateSlotDir {
+                        path: directory.clone(),
+                        source,
+                    }
+                })?;
                 args.extend([
                     "--slot-save-path".into(),
                     directory.to_string_lossy().into_owned(),
@@ -197,11 +236,11 @@ fn has_flag(args: &[String], names: &[&str]) -> bool {
     args.iter().any(|arg| names.contains(&arg.as_str()))
 }
 
-fn free_port() -> Result<u16, String> {
+fn free_port() -> Result<u16, LauncherError> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
         .map(|address| address.port())
-        .map_err(|error| format!("cannot find a free port: {error}"))
+        .map_err(LauncherError::FreePort)
 }
 
 fn default_slot_directory() -> PathBuf {

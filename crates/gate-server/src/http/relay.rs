@@ -2,21 +2,32 @@
 
 use super::*;
 
+/// Parameters for forwarding an HTTP request to a backend server.
+pub(super) struct Forward<'a> {
+    pub(super) link: &'a BackendLink,
+    pub(super) method: &'a Method,
+    pub(super) uri: &'a Uri,
+    pub(super) headers: &'a HeaderMap,
+    pub(super) peer: SocketAddr,
+    pub(super) body: Bytes,
+    pub(super) owns_key: bool,
+    pub(super) request_id: &'a str,
+}
+
 /// Builds the request to a backend: hop-by-hop and configured headers
 /// removed, the gate's own credentials replaced by the server's, the
 /// client's address added.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn upstream_request(
-    state: &AppState,
-    link: &BackendLink,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    peer: SocketAddr,
-    body: Bytes,
-    owns_key: bool,
-    request_id: &str,
-) -> reqwest::RequestBuilder {
+pub(super) fn upstream_request(state: &AppState, forward: Forward<'_>) -> reqwest::RequestBuilder {
+    let Forward {
+        link,
+        method,
+        uri,
+        headers,
+        peer,
+        body,
+        owns_key,
+        request_id,
+    } = forward;
     let url = format!(
         "{}{}",
         link.server.base(),
@@ -53,21 +64,9 @@ pub(super) fn upstream_request(
 }
 
 /// Forwards a request the gate does not schedule and streams the answer.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn relay(
-    state: &AppState,
-    link: &BackendLink,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    peer: SocketAddr,
-    body: Bytes,
-    owns_key: bool,
-    request_id: &str,
-) -> Response {
-    let request = upstream_request(
-        state, link, method, uri, headers, peer, body, owns_key, request_id,
-    );
+pub(super) async fn relay(state: &AppState, forward: Forward<'_>) -> Response {
+    let request_id = forward.request_id;
+    let request = upstream_request(state, forward);
     let response = match request.send().await {
         Ok(response) => response,
         Err(problem) => {

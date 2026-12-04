@@ -12,7 +12,9 @@
 //! - [`report`]: finished requests become metrics, totals, and events.
 //! - [`view`]: the status document and gauges.
 //! - [`reload`]: applying a reloaded configuration.
-use crate::config::{BackendConfig, Config, LayoutKind, QueueOrderKind, VictimKind};
+use crate::config::{
+    BackendConfig, Config, LayoutKind, MIN_QUEUE_TICK_MS, QueueOrderKind, VictimKind,
+};
 use crate::control::Control;
 use crate::metrics::{Metrics, Timing, labels};
 use crate::models::{Models, reported_names};
@@ -44,9 +46,9 @@ mod report;
 mod view;
 mod watcher;
 
-pub use reload::{restart_notes, scheduler_config};
-pub(crate) use report::rejection_reason;
-pub use watcher::{namespace, watch_upstream};
+pub use reload::{ReloadError, restart_notes, scheduler_config};
+pub(crate) use report::{rejection_reason, rejection_status};
+pub use watcher::{Watcher, namespace};
 
 /// The answer to a waiting request.
 #[derive(Debug)]
@@ -55,8 +57,6 @@ pub enum Grant {
         slot: SlotId,
         generation: Tokens,
         exclusive: bool,
-        /// Prompt tokens the server should find in its cache.
-        reuse: Tokens,
     },
     Refused(Rejection),
 }
@@ -145,8 +145,9 @@ enum Message {
         detail: Option<Value>,
     },
     SwapUnsupported(BackendId, String),
+    ClearedBehind(BackendId),
     Upstream(BackendId, Upstream),
-    Reconfigure(Arc<Config>, oneshot::Sender<Result<Vec<String>, String>>),
+    Reconfigure(Arc<Config>, oneshot::Sender<Result<(), ReloadError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -271,13 +272,13 @@ impl Handle {
         self.events.subscribe()
     }
 
-    /// Applies a new configuration; returns notes on what needs a restart.
-    pub async fn reconfigure(&self, config: Arc<Config>) -> Result<Vec<String>, String> {
+    /// Applies a new configuration to the engine actor.
+    pub async fn reconfigure(&self, config: Arc<Config>) -> Result<(), ReloadError> {
         let (reply, answer) = oneshot::channel();
         self.sender
             .send(Message::Reconfigure(config, reply))
-            .map_err(|_| "the engine stopped".to_owned())?;
-        answer.await.map_err(|_| "the engine stopped".to_owned())?
+            .map_err(|_| ReloadError::EngineStopped)?;
+        answer.await.map_err(|_| ReloadError::EngineStopped)?
     }
 
     /// Refuses everything waiting and stops the engine.
@@ -361,6 +362,8 @@ struct BackendState {
     capabilities: Capabilities,
     known: bool,
     up: bool,
+    /// Warned once when this backend's server cleared idle slots behind the gate's back.
+    warned_cleared_behind: bool,
 }
 
 /// Policies a program may supply instead of the configured ones.
@@ -468,6 +471,7 @@ impl Engine {
                 capabilities: Capabilities::default(),
                 known: false,
                 up: false,
+                warned_cleared_behind: false,
             })
             .collect();
         let engine = Self {
@@ -495,8 +499,13 @@ impl Engine {
     }
 
     pub async fn run(mut self) {
-        let mut tick =
-            tokio::time::interval(self.config.queue.tick.0.max(Duration::from_millis(50)));
+        let mut tick = tokio::time::interval(
+            self.config
+                .queue
+                .tick
+                .0
+                .max(Duration::from_millis(MIN_QUEUE_TICK_MS)),
+        );
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // However the loop ends (a panic included), the gate learns of it.
         struct Stopped(Arc<Vitals>);
@@ -582,6 +591,17 @@ impl Engine {
                     self.scheduler.disable_swap(backend);
                 }
             }
+            Message::ClearedBehind(backend) => {
+                if let Some(state) = self.backends.get_mut(usize::from(backend.0))
+                    && !state.warned_cleared_behind
+                {
+                    state.warned_cleared_behind = true;
+                    warn!(
+                        backend = state.link.name,
+                        "the server clears idle slots itself, so the gate cannot save them; start llama-server with --no-cache-idle-slots"
+                    );
+                }
+            }
             Message::Upstream(backend, change) => self.upstream(backend, change),
             Message::Reconfigure(config, reply) => {
                 let _ = reply.send(self.reconfigure(config));
@@ -629,7 +649,7 @@ impl Engine {
             demand.work,
         );
         debug!(%ticket, %client, %class, dialect, prompt = demand.prompt, generation = demand.generation, measured, "request queued");
-        self.clients.entry(client.clone()).or_default().id = Some(demand.client);
+        self.client_stats_mut(&client).id = Some(demand.client);
         self.waiting.insert(
             ticket,
             Waiter {
@@ -843,6 +863,30 @@ impl Engine {
         self.backends
             .get(usize::from(backend.0))
             .map_or_else(|| backend.to_string(), |state| state.link.name.clone())
+    }
+
+    /// Looks up or creates per-client stats, capping distinct keys at
+    /// [`crate::clients::MAX_CLIENTS`] so a custom [`Identify`] cannot grow
+    /// the table without bound.
+    fn client_stats_mut(&mut self, name: &Arc<str>) -> &mut ClientStats {
+        if self.clients.contains_key(name) {
+            return self.clients.entry(name.clone()).or_default();
+        }
+        if self.clients.len() >= crate::clients::MAX_CLIENTS
+            && name.as_ref() != crate::clients::OVERFLOW_CLIENT
+        {
+            if !self.clients.contains_key(crate::clients::OVERFLOW_CLIENT) {
+                warn!(
+                    limit = crate::clients::MAX_CLIENTS,
+                    "too many distinct clients in engine stats; further ones share the identity \"(other)\""
+                );
+            }
+            return self
+                .clients
+                .entry(Arc::from(crate::clients::OVERFLOW_CLIENT))
+                .or_default();
+        }
+        self.clients.entry(name.clone()).or_default()
     }
 
     fn emit(&self, mut event: Value) {

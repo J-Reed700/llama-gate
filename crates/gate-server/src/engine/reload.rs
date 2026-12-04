@@ -1,12 +1,58 @@
 //! Applying a reloaded configuration.
 
 use super::*;
+use crate::config::ConfigError;
+use std::fmt;
+use std::path::PathBuf;
+
+/// Why a live configuration reload failed.
+#[derive(Debug)]
+pub enum ReloadError {
+    NoSource,
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Config(ConfigError),
+    EngineStopped,
+}
+
+impl fmt::Display for ReloadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReloadError::NoSource => {
+                formatter.write_str("the gate was not started from a configuration file")
+            }
+            ReloadError::Read { path, source } => {
+                write!(formatter, "cannot read {}: {source}", path.display())
+            }
+            ReloadError::Config(error) => write!(formatter, "{error}"),
+            ReloadError::EngineStopped => formatter.write_str("the engine stopped"),
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReloadError::Read { source, .. } => Some(source),
+            ReloadError::Config(error) => Some(error),
+            ReloadError::NoSource | ReloadError::EngineStopped => None,
+        }
+    }
+}
+
+impl From<ConfigError> for ReloadError {
+    fn from(error: ConfigError) -> Self {
+        ReloadError::Config(error)
+    }
+}
 
 impl Engine {
     /// Applies a reloaded configuration: classes, queue and eviction
-    /// policy, admission settings. Backends and the listen address need a
-    /// restart, which the returned notes say.
-    pub(super) fn reconfigure(&mut self, config: Arc<Config>) -> Result<Vec<String>, String> {
+    /// policy, admission settings. Startup-immutable fields are preserved by
+    /// the caller via [`Config::apply_reload_onto`].
+    pub(super) fn reconfigure(&mut self, config: Arc<Config>) -> Result<(), ReloadError> {
         config.validate()?;
         let names = config.class_names();
         let default = names
@@ -26,7 +72,7 @@ impl Engine {
         self.class_names = config.class_names();
         self.config = config;
         info!(classes = self.class_names.len(), "configuration reloaded");
-        Ok(Vec::new())
+        Ok(())
     }
 }
 

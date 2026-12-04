@@ -1,37 +1,60 @@
 //! A scheduled request from arrival to its end, across attempts.
 
 use super::*;
+use gate_llama::Measurement;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn generate(
-    state: Arc<AppState>,
-    config: Arc<Config>,
-    parts: axum::http::request::Parts,
-    peer: SocketAddr,
-    dialect: Arc<dyn Dialect>,
-    body: Value,
-    size: usize,
-    held: Held,
-    identity: Identity,
-    model: ModelId,
-    owns_key: bool,
-    request_id: String,
-) -> Response {
+/// Everything needed to measure, schedule, and run a generative request.
+pub(super) struct GenerateRequest {
+    pub(super) state: Arc<AppState>,
+    pub(super) config: Arc<Config>,
+    pub(super) parts: axum::http::request::Parts,
+    pub(super) peer: SocketAddr,
+    pub(super) dialect: Arc<dyn Dialect>,
+    pub(super) body: Value,
+    pub(super) size: usize,
+    pub(super) held: Held,
+    pub(super) identity: Identity,
+    pub(super) model: ModelId,
+    pub(super) owns_key: bool,
+    pub(super) request_id: String,
+}
+
+struct MeasuredRequest {
+    measurement: Measurement,
+    measured: Duration,
+    measured_label: &'static str,
+    class_name: String,
+    model_name: String,
+    generation: Tokens,
+    min_generation: Tokens,
+    arrived: Instant,
+}
+
+pub(super) async fn generate(request: GenerateRequest) -> Response {
     let arrived = Instant::now();
-    let Some(link) = state.backend_for(Some(model)) else {
+    let Some(link) = request.state.backend_for(Some(request.model)) else {
         return with_request_id(
             error(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "no backend serves this model".into(),
             ),
-            &request_id,
+            &request.request_id,
         );
     };
     let measurer = link.measurer.borrow().clone();
-    let scope = config.clients.isolate.then(|| identity.name.to_string());
+    let scope = request
+        .config
+        .clients
+        .isolate
+        .then(|| request.identity.name.to_string());
     let measurement = measurer
-        .measure_in(dialect.as_ref(), &body, size, scope.as_deref())
+        .measure_in(
+            request.dialect.as_ref(),
+            &request.body,
+            request.size,
+            scope.as_deref(),
+        )
         .await;
     let measured = arrived.elapsed();
     if measurement.mismatch {
@@ -40,62 +63,127 @@ pub(super) async fn generate(
             "incremental tokenization disagreed with the server; prompts of this model are tokenized whole from now on"
         );
     }
-    let class_name = config
+    let class_name = request
+        .config
         .class_names()
-        .get(usize::from(identity.class.0))
+        .get(usize::from(request.identity.class.0))
         .cloned()
         .unwrap_or_default();
-    let admission = &config.admission;
-    let class = config.classes.get(&class_name);
-    let (generation, min_generation) = if measurement.generates {
-        let default = class
-            .and_then(|class| class.default_generation)
-            .unwrap_or(admission.default_generation);
-        let ceiling = class
-            .and_then(|class| class.max_generation)
-            .or((admission.max_generation > 0).then_some(admission.max_generation));
-        let mut generation = measurement.requested_generation.unwrap_or(default).max(1);
-        if let Some(ceiling) = ceiling {
-            generation = generation.min(ceiling.max(1));
-        }
-        (generation, admission.min_generation.min(generation))
-    } else {
-        (0, 0)
+    let (generation, min_generation) =
+        resolve_generation(&request.config, &class_name, &measurement);
+    let measured_label = measured_label(&measurement);
+    let model_name = request.state.models.name(request.model);
+    let measured_req = MeasuredRequest {
+        measurement,
+        measured,
+        measured_label,
+        class_name,
+        model_name,
+        generation,
+        min_generation,
+        arrived,
     };
-    let model_name = state.models.name(model);
-    let measured_label = match (measurement.exact, measurement.method) {
+
+    if request.config.server.mode == Mode::Observe {
+        return observe_passthrough(&request, &link, &measured_req).await;
+    }
+
+    let (session, grant) = build_session(request, measured_req);
+    session.run(grant).await
+}
+
+fn measured_label(measurement: &Measurement) -> &'static str {
+    match (measurement.exact, measurement.method) {
         (false, _) => "estimated",
         (true, Some(Tokenization::Incremental)) => "incremental",
         (true, _) => "exact",
-    };
-
-    if config.server.mode == Mode::Observe {
-        info!(
-            request_id = %request_id,
-            client = %identity.name,
-            class = %class_name,
-            model = model_name,
-            dialect = dialect.name(),
-            prompt = measurement.prompt,
-            measured = measured_label,
-            generation,
-            "observe: forwarding without scheduling"
-        );
-        let bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
-        return relay(
-            &state,
-            &link,
-            &parts.method,
-            &parts.uri,
-            &parts.headers,
-            peer,
-            bytes,
-            owns_key,
-            &request_id,
-        )
-        .await;
     }
+}
 
+fn resolve_generation(
+    config: &Config,
+    class_name: &str,
+    measurement: &Measurement,
+) -> (Tokens, Tokens) {
+    if !measurement.generates {
+        return (0, 0);
+    }
+    let admission = &config.admission;
+    let class = config.classes.get(class_name);
+    let default = class
+        .and_then(|class| class.default_generation)
+        .unwrap_or(admission.default_generation);
+    let ceiling = class
+        .and_then(|class| class.max_generation)
+        .or((admission.max_generation > 0).then_some(admission.max_generation));
+    let mut generation = measurement.requested_generation.unwrap_or(default).max(1);
+    if let Some(ceiling) = ceiling {
+        generation = generation.min(ceiling.max(1));
+    }
+    (generation, admission.min_generation.min(generation))
+}
+
+async fn observe_passthrough(
+    request: &GenerateRequest,
+    link: &BackendLink,
+    measured: &MeasuredRequest,
+) -> Response {
+    info!(
+        request_id = %request.request_id,
+        client = %request.identity.name,
+        class = %measured.class_name,
+        model = measured.model_name,
+        dialect = request.dialect.name(),
+        prompt = measured.measurement.prompt,
+        measured = measured.measured_label,
+        generation = measured.generation,
+        "observe: forwarding without scheduling"
+    );
+    let bytes = Bytes::from(serde_json::to_vec(&request.body).unwrap_or_default());
+    relay(
+        &request.state,
+        Forward {
+            link,
+            method: &request.parts.method,
+            uri: &request.parts.uri,
+            headers: &request.parts.headers,
+            peer: request.peer,
+            body: bytes,
+            owns_key: request.owns_key,
+            request_id: &request.request_id,
+        },
+    )
+    .await
+}
+
+fn build_session(
+    request: GenerateRequest,
+    measured_req: MeasuredRequest,
+) -> (Session, oneshot::Receiver<Grant>) {
+    let GenerateRequest {
+        state,
+        config,
+        parts,
+        peer,
+        dialect,
+        body,
+        size: _,
+        held,
+        identity,
+        model,
+        owns_key,
+        request_id,
+    } = request;
+    let MeasuredRequest {
+        measurement,
+        measured,
+        measured_label,
+        class_name,
+        model_name,
+        generation,
+        min_generation,
+        arrived,
+    } = measured_req;
     let ticket = TicketId(state.tickets.fetch_add(1, Ordering::Relaxed) + 1);
     let control = Arc::new(Control::default());
     let (reply, grant) = oneshot::channel();
@@ -169,7 +257,7 @@ pub(super) async fn generate(
             bounced: 0,
         },
     };
-    session.run(grant).await
+    (session, grant)
 }
 
 /// Times a request may be placed again because its server was not ready.
@@ -183,6 +271,11 @@ pub(super) enum Attempt {
     /// The server refused the connection; the next grant arrives here.
     Bounced(oneshot::Receiver<Grant>),
     Failed(String),
+}
+
+enum PumpAttempt {
+    Finished,
+    Paused(Option<oneshot::Receiver<Grant>>),
 }
 
 /// A request from arrival to its end, across attempts.
@@ -244,7 +337,6 @@ impl Session {
                     slot,
                     generation,
                     exclusive,
-                    ..
                 }) => (slot, generation, exclusive),
                 Ok(Grant::Refused(rejection)) => return self.refuse(&rejection),
                 Err(_) => {
@@ -321,14 +413,16 @@ impl Session {
         let bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
         let request = upstream_request(
             &self.state,
-            &link,
-            &self.method,
-            &self.uri,
-            &self.headers,
-            self.peer,
-            bytes,
-            self.owns_key,
-            &self.request_id,
+            Forward {
+                link: &link,
+                method: &self.method,
+                uri: &self.uri,
+                headers: &self.headers,
+                peer: self.peer,
+                body: bytes,
+                owns_key: self.owns_key,
+                request_id: &self.request_id,
+            },
         );
         let control = self.control.clone();
         let outcome = tokio::select! {
@@ -366,16 +460,8 @@ impl Session {
         self.first_output = Some(Instant::now());
         self.state.handle.started(self.ticket);
         let status = response.status();
-        let mut builder = Response::builder().status(status.as_u16());
-        for (name, value) in response.headers() {
-            if !is_hop_by_hop(name.as_str()) && *name != REQUEST_ID_HEADER {
-                builder = builder.header(name.as_str(), value.as_bytes());
-            }
-        }
         let request_id = self.request_id.clone();
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            builder = builder.header(REQUEST_ID_HEADER, value);
-        }
+        let builder = mirror_headers(&response, &request_id);
         let stream = Leased {
             inner: response.bytes_stream(),
             reader: WholeReader::new(self.dialect.wire()),
@@ -392,16 +478,8 @@ impl Session {
     /// outlives this attempt, should the request be paused before it
     /// produces anything.
     fn commit_stream(self, response: reqwest::Response) -> Response {
-        let mut builder = Response::builder().status(response.status().as_u16());
-        for (name, value) in response.headers() {
-            if !is_hop_by_hop(name.as_str()) && *name != REQUEST_ID_HEADER {
-                builder = builder.header(name.as_str(), value.as_bytes());
-            }
-        }
         let request_id = self.request_id.clone();
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            builder = builder.header(REQUEST_ID_HEADER, value);
-        }
+        let builder = mirror_headers(&response, &request_id);
         let (sender, receiver) = mpsc::channel(64);
         tokio::spawn(self.pump(sender, Some(response), None));
         builder.body(channel_body(receiver)).unwrap_or_else(|_| {
@@ -449,128 +527,25 @@ impl Session {
             .max(Duration::from_millis(100));
         loop {
             if let Some(response) = current.take() {
-                if !response.status().is_success() {
-                    let status = response.status().as_u16();
-                    let text = response.text().await.unwrap_or_default();
-                    let message = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or(text);
-                    let _ = sender
-                        .send(Ok(self.dialect_error(
-                            "server_error",
-                            &format!("HTTP {status}: {message}"),
-                        )))
-                        .await;
-                    self.close("error", status, None);
-                    return;
-                }
-                let mut stream = response.bytes_stream();
-                // Events are relayed whole, and output is told by meaning:
-                // progress and opening events before the first token leave
-                // the request pausable.
-                let mut reader =
-                    Reader::new(self.dialect.wire()).strip_usage_only(self.strip_usage);
-                'attempt: loop {
-                    let step = if self.control.started() {
-                        Some(stream.next().await)
-                    } else {
-                        let control = self.control.clone();
-                        tokio::select! {
-                            biased;
-                            _ = control.paused() => None,
-                            chunk = stream.next() => Some(chunk),
-                        }
-                    };
-                    match step {
-                        None => {
-                            // Paused before any output: drop this attempt.
-                            self.report.preempted += 1;
-                            grant = self.control.take_regrant();
-                            break;
-                        }
-                        Some(Some(Ok(chunk))) => {
-                            for piece in reader.read(&chunk) {
-                                if self.first_output.is_none() && piece.kind == Kind::Output {
-                                    if !self.control.begin() {
-                                        self.report.preempted += 1;
-                                        grant = self.control.take_regrant();
-                                        break 'attempt;
-                                    }
-                                    self.first_output = Some(Instant::now());
-                                    self.state.handle.started(self.ticket);
-                                }
-                                if piece.kind == Kind::Output {
-                                    self.relayed += 1;
-                                }
-                                if sender.send(Ok(piece.bytes)).await.is_err() {
-                                    // The client left; dropping the stream
-                                    // cancels the request upstream.
-                                    self.close("cancelled", 499, None);
-                                    return;
-                                }
-                            }
-                        }
-                        Some(Some(Err(error))) => {
-                            let _ = sender
-                                .send(Ok(self.dialect_error("server_error", &error.to_string())))
-                                .await;
-                            self.close("error", 502, None);
-                            return;
-                        }
-                        Some(None) => {
-                            if let Some(rest) = reader.finish() {
-                                let _ = sender.send(Ok(rest)).await;
-                            }
-                            // llama.cpp ends a failed stream like any other:
-                            // only its error event says it failed.
-                            match reader.failure() {
-                                Some(failure) => {
-                                    warn!(ticket = %self.ticket, %failure, "the server reported an error mid-stream");
-                                    self.close("error", 500, None);
-                                }
-                                None => self.close("ok", 200, Some(reader.usage())),
-                            }
-                            return;
-                        }
-                    }
+                match self.pump_attempt(&sender, response).await {
+                    PumpAttempt::Finished => return,
+                    PumpAttempt::Paused(next) => grant = next,
                 }
             }
-            // Waiting for a grant (the first, or the next after a pause or
-            // a bounce), pinging the client meanwhile.
-            let Some(mut receiver) = grant.take() else {
-                let _ = sender
-                    .send(Ok(
-                        self.dialect_error("server_error", "the request lost its place")
-                    ))
+            let Some(receiver) = grant.take() else {
+                self.send_error(&sender, "server_error", "the request lost its place")
                     .await;
                 self.close("error", 500, None);
                 return;
             };
-            let mut ping = tokio::time::interval(interval);
-            ping.tick().await;
-            let granted = loop {
-                tokio::select! {
-                    granted = &mut receiver => break granted,
-                    _ = ping.tick() => {
-                        if sender.send(Ok(Bytes::from_static(b": queued\n\n"))).await.is_err() {
-                            self.close("cancelled", 499, None);
-                            return;
-                        }
-                    }
-                }
+            let Some(granted) = self.wait_with_pings(&sender, receiver, interval).await else {
+                return;
             };
             match granted {
                 Ok(Grant::Run {
                     slot,
                     generation,
                     exclusive,
-                    ..
                 }) => match self.attempt(slot, generation, exclusive).await {
                     Attempt::Response(response) => current = Some(response),
                     Attempt::Paused(next) => {
@@ -582,24 +557,19 @@ impl Session {
                         grant = Some(next);
                     }
                     Attempt::Failed(message) => {
-                        let _ = sender
-                            .send(Ok(self.dialect_error("server_error", &message)))
-                            .await;
+                        self.send_error(&sender, "server_error", &message).await;
                         self.close("error", 502, None);
                         return;
                     }
                 },
                 Ok(Grant::Refused(rejection)) => {
                     let (status, kind, message) = describe(&rejection);
-                    let _ = sender.send(Ok(self.dialect_error(kind, &message))).await;
+                    self.send_error(&sender, kind, &message).await;
                     self.close("refused", status.as_u16(), None);
                     return;
                 }
                 Err(_) => {
-                    let _ = sender
-                        .send(Ok(
-                            self.dialect_error("server_error", "the scheduler stopped")
-                        ))
+                    self.send_error(&sender, "server_error", "the scheduler stopped")
                         .await;
                     self.close("error", 503, None);
                     return;
@@ -608,9 +578,133 @@ impl Session {
         }
     }
 
-    /// An error inside a stream that has begun, as the request's API frames it.
-    fn dialect_error(&self, kind: &str, message: &str) -> Bytes {
-        Bytes::from(self.dialect.error_event(kind, message))
+    async fn pump_attempt(
+        &mut self,
+        sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+        response: reqwest::Response,
+    ) -> PumpAttempt {
+        if !response.status().is_success() {
+            self.pump_error_response(sender, response).await;
+            return PumpAttempt::Finished;
+        }
+        let mut stream = response.bytes_stream();
+        // Events are relayed whole, and output is told by meaning:
+        // progress and opening events before the first token leave
+        // the request pausable.
+        let mut reader = Reader::new(self.dialect.wire()).strip_usage_only(self.strip_usage);
+        loop {
+            let step = if self.control.started() {
+                Some(stream.next().await)
+            } else {
+                let control = self.control.clone();
+                tokio::select! {
+                    biased;
+                    _ = control.paused() => None,
+                    chunk = stream.next() => Some(chunk),
+                }
+            };
+            match step {
+                None => {
+                    self.report.preempted += 1;
+                    return PumpAttempt::Paused(self.control.take_regrant());
+                }
+                Some(Some(Ok(chunk))) => {
+                    for piece in reader.read(&chunk) {
+                        if self.first_output.is_none() && piece.kind == Kind::Output {
+                            if !self.control.begin() {
+                                self.report.preempted += 1;
+                                return PumpAttempt::Paused(self.control.take_regrant());
+                            }
+                            self.first_output = Some(Instant::now());
+                            self.state.handle.started(self.ticket);
+                        }
+                        if piece.kind == Kind::Output {
+                            self.relayed += 1;
+                        }
+                        if sender.send(Ok(piece.bytes)).await.is_err() {
+                            // The client left; dropping the stream cancels the request upstream.
+                            self.close("cancelled", 499, None);
+                            return PumpAttempt::Finished;
+                        }
+                    }
+                }
+                Some(Some(Err(error))) => {
+                    self.send_error(sender, "server_error", &error.to_string())
+                        .await;
+                    self.close("error", 502, None);
+                    return PumpAttempt::Finished;
+                }
+                Some(None) => {
+                    if let Some(rest) = reader.finish() {
+                        let _ = sender.send(Ok(rest)).await;
+                    }
+                    // llama.cpp ends a failed stream like any other:
+                    // only its error event says it failed.
+                    match reader.failure() {
+                        Some(failure) => {
+                            warn!(ticket = %self.ticket, %failure, "the server reported an error mid-stream");
+                            self.close("error", 500, None);
+                        }
+                        None => self.close("ok", 200, Some(reader.usage())),
+                    }
+                    return PumpAttempt::Finished;
+                }
+            }
+        }
+    }
+
+    async fn pump_error_response(
+        &mut self,
+        sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+        response: reqwest::Response,
+    ) {
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let message = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(text);
+        self.send_error(sender, "server_error", &format!("HTTP {status}: {message}"))
+            .await;
+        self.close("error", status, None);
+    }
+
+    async fn wait_with_pings(
+        &mut self,
+        sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+        mut receiver: oneshot::Receiver<Grant>,
+        interval: Duration,
+    ) -> Option<Result<Grant, oneshot::error::RecvError>> {
+        let mut ping = tokio::time::interval(interval);
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                granted = &mut receiver => return Some(granted),
+                _ = ping.tick() => {
+                    if sender.send(Ok(Bytes::from_static(b": queued\n\n"))).await.is_err() {
+                        self.close("cancelled", 499, None);
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends an error inside a stream that has begun, as the request's API frames it.
+    async fn send_error(
+        &self,
+        sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+        kind: &str,
+        message: &str,
+    ) {
+        let _ = sender
+            .send(Ok(Bytes::from(self.dialect.error_event(kind, message))))
+            .await;
     }
 
     fn refuse(mut self, rejection: &Rejection) -> Response {
@@ -670,6 +764,19 @@ impl Session {
             _ => self.state.handle.withdraw(self.ticket, Some(report)),
         }
     }
+}
+
+fn mirror_headers(response: &reqwest::Response, request_id: &str) -> axum::http::response::Builder {
+    let mut builder = Response::builder().status(response.status().as_u16());
+    for (name, value) in response.headers() {
+        if !is_hop_by_hop(name.as_str()) && *name != REQUEST_ID_HEADER {
+            builder = builder.header(name.as_str(), value.as_bytes());
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(request_id) {
+        builder = builder.header(REQUEST_ID_HEADER, value);
+    }
+    builder
 }
 
 pub(super) fn channel_body(receiver: mpsc::Receiver<Result<Bytes, std::io::Error>>) -> Body {
