@@ -44,9 +44,10 @@ pub(super) struct Launch {
 /// The learned margin pads a request only up to what the pool holds: a request
 /// that needs all of it runs alone either way.
 pub(super) fn kv_need(demand: &Demand, overrun: Tokens, limit: Tokens) -> Tokens {
-    let generation = demand.generation.min(limit.saturating_sub(demand.prompt));
-    let base = demand.prompt.saturating_add(generation);
-    base.saturating_add(overrun).min(limit.max(base))
+    let min_prompt = demand.min_prompt();
+    let generation = demand.generation.min(limit.saturating_sub(min_prompt));
+    let base = demand.prompt.saturating_add(generation).min(limit);
+    base.saturating_add(overrun).min(limit)
 }
 
 /// Making room by pausing requests.
@@ -253,7 +254,8 @@ impl Scheduler {
 
     fn plan(&self, index: usize, allow_eviction: bool, now: Millis) -> Plan {
         let demand = &self.waiting[index].demand;
-        let floor = demand.prompt.saturating_add(demand.min_generation);
+        let min_prompt = demand.min_prompt();
+        let floor = min_prompt.saturating_add(demand.min_generation);
         // The model's largest backend decides whether the prompt can ever
         // fit. Until one is announced, the request waits.
         let Some(limit) = self.limit(demand.model) else {
@@ -261,7 +263,7 @@ impl Scheduler {
         };
         if floor > limit {
             return Plan::Refuse(Rejection::TooLarge {
-                prompt: demand.prompt,
+                prompt: min_prompt,
                 limit,
             });
         }
@@ -271,7 +273,7 @@ impl Scheduler {
             if !backend.serves(demand.model) || floor > limit {
                 continue;
             }
-            let generation = demand.generation.min(limit - demand.prompt);
+            let generation = demand.generation.min(limit - min_prompt);
             // The best snapshot does not depend on the slot.
             let partial = self.config.eviction.partial && backend.partial;
             let snapshot = backend
@@ -539,7 +541,7 @@ impl Scheduler {
             .classes
             .get(usize::from(demand.class.0))?
             .priority;
-        let floor = demand.prompt.saturating_add(demand.min_generation);
+        let floor = demand.min_prompt().saturating_add(demand.min_generation);
         let mut best: Option<((usize, Tokens), Preemption)> = None;
         for (backend_index, backend) in self.backends.iter().enumerate() {
             let limit = backend.pool.layout.request_limit();

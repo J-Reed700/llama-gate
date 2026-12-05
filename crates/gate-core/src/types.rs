@@ -120,6 +120,9 @@ pub struct Demand {
     /// Prompt tokens one of its tasks holds at once: measured exactly, or a
     /// conservative estimate. For a request of several prompts, the largest.
     pub prompt: Tokens,
+    /// Optional optimistic lower bound when `prompt` was estimated rather than
+    /// tokenized exactly. `None` means `prompt` is exact.
+    pub prompt_floor: Option<Tokens>,
     /// Prompt tokens it processes in total, charged to its client for
     /// fairness. Equals `prompt` for a single prompt.
     pub work: Tokens,
@@ -146,6 +149,13 @@ impl Demand {
     /// Prompt plus reserved generation.
     pub fn need(&self) -> Tokens {
         self.prompt.saturating_add(self.generation)
+    }
+
+    /// Lower bound on the prompt's true token count: equals `prompt` when
+    /// measured exactly, or `prompt_floor` (clamped to `prompt`) when estimated.
+    pub fn min_prompt(&self) -> Tokens {
+        self.prompt_floor
+            .map_or(self.prompt, |floor| floor.min(self.prompt))
     }
 }
 

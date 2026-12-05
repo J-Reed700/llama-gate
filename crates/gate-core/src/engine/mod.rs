@@ -256,11 +256,12 @@ impl Scheduler {
             // A prompt no server of its model could ever hold is refused at
             // once rather than when it reaches the head of the line.
             let limit = self.limit(demand.model);
+            let min_prompt = demand.min_prompt();
             if let Some(limit) =
-                limit.filter(|limit| demand.prompt.saturating_add(demand.min_generation) > *limit)
+                limit.filter(|limit| min_prompt.saturating_add(demand.min_generation) > *limit)
             {
                 Some(Rejection::TooLarge {
-                    prompt: demand.prompt,
+                    prompt: min_prompt,
                     limit,
                 })
             } else {
