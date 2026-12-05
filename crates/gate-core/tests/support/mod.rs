@@ -323,6 +323,7 @@ impl Harness {
                 class,
                 model,
                 prompt,
+                prompt_floor: None,
                 work: prompt,
                 generation,
                 min_generation: u64::from(pinned),

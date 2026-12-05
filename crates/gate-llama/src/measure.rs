@@ -36,6 +36,10 @@ pub struct Measurement {
     /// Prompt tokens one of its tasks holds at once: for several prompts,
     /// the largest.
     pub prompt: Tokens,
+    /// Lower bound on the prompt's true token count. Equals `prompt` when
+    /// tokenized by the server, or a generous floor when estimated from bytes
+    /// so conservative byte ratios never falsely refuse valid large prompts.
+    pub prompt_floor: Tokens,
     /// Prompt tokens the request processes in total.
     pub work: Tokens,
     pub prefix: Prefix,
@@ -124,6 +128,7 @@ impl Measurer {
         let generates = dialect.generates();
         let mut measurement = Measurement {
             prompt: 0,
+            prompt_floor: 0,
             work: 0,
             prefix: Prefix::opaque(0),
             exact: false,
@@ -146,17 +151,22 @@ impl Measurer {
                 let mut exact = true;
                 for item in items {
                     let size = Self::size_of(&item).unwrap_or(share);
-                    let tokens = match self.tokens(&item).await {
-                        Some(tokenized) => tokenized.tokens.len() as Tokens,
+                    let (tokens, floor) = match self.tokens(&item).await {
+                        Some(tokenized) => {
+                            let n = tokenized.tokens.len() as Tokens;
+                            (n, n)
+                        }
                         None => {
                             exact = false;
-                            self.estimate(size)
+                            (self.estimate(size), self.estimate_floor(size))
                         }
                     };
                     measurement.prompt = measurement.prompt.max(tokens);
+                    measurement.prompt_floor = measurement.prompt_floor.max(floor);
                     measurement.work += tokens;
                 }
                 measurement.prompt += media;
+                measurement.prompt_floor += media;
                 measurement.work += media;
                 measurement.exact = exact;
                 measurement.prefix = Prefix::opaque(measurement.prompt);
@@ -170,6 +180,7 @@ impl Measurer {
                     measurement.prefix =
                         Prefix::from_tokens_in(&namespace, &tokenized.tokens, self.config.block);
                     measurement.prompt = tokenized.tokens.len() as Tokens + media;
+                    measurement.prompt_floor = measurement.prompt;
                     measurement.exact = true;
                     measurement.method = Some(tokenized.method);
                     measurement.mismatch = tokenized.mismatch;
@@ -184,6 +195,7 @@ impl Measurer {
                         size
                     };
                     measurement.prompt = self.estimate(bytes) + media;
+                    measurement.prompt_floor = self.estimate_floor(bytes) + media;
                     measurement.prefix = Prefix::opaque(measurement.prompt);
                 }
             },
@@ -257,6 +269,15 @@ impl Measurer {
         } else {
             1.0
         };
+        (size as f64 / ratio).ceil() as Tokens
+    }
+
+    /// Optimistic lower bound for byte-estimated prompts: modern BPE tokenizers
+    /// reach ~5-6 bytes/token on repetitive English, so rejecting only when this
+    /// floor exceeds capacity avoids false `TooLarge` refusals while still
+    /// stopping genuinely oversized payloads early.
+    fn estimate_floor(&self, size: usize) -> Tokens {
+        let ratio = self.config.bytes_per_token.max(6.0);
         (size as f64 / ratio).ceil() as Tokens
     }
 }

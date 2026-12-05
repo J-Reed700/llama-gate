@@ -195,6 +195,7 @@ fn build_session(
             class: identity.class,
             model,
             prompt: measurement.prompt,
+            prompt_floor: (!measurement.exact).then_some(measurement.prompt_floor),
             work: measurement.work,
             generation,
             min_generation,
@@ -748,6 +749,9 @@ impl Session {
             report.generated = (self.streaming || outcome != "cancelled").then_some(self.relayed);
         }
         if let Some(usage) = usage {
+            if let Some(prompt) = usage.prompt {
+                report.prompt = prompt;
+            }
             report.cached = usage.cached;
             report.generated = usage.generated;
             // The server's own measure; for a stream, failing that, the

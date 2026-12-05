@@ -981,6 +981,7 @@ fn cost_benefit_eviction_protects_large_warm_prefix_over_stale_one() {
         class: ClassId(0),
         model: ModelId(0),
         prompt,
+        prompt_floor: None,
         work: prompt,
         generation,
         min_generation: 1,
@@ -1111,4 +1112,95 @@ fn time_aware_easy_backfill_blocks_slow_candidates_near_window_expiry() {
         .unwrap()
         .tokens;
     assert_eq!(slot_usage, 58_000);
+}
+
+#[test]
+fn estimated_prompt_above_limit_with_fitting_floor_is_admitted_without_truncating_generation() {
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            classes: vec![class("standard", 0)],
+            backfill: None,
+            eviction: EvictionPolicy::default(),
+            max_preemptions: 3,
+            unavailable_after: None,
+        },
+        Box::new(Vtc::default()),
+        Box::new(CostBenefit),
+    );
+    let now = 0;
+    let _ = scheduler.handle(Event::BackendUp {
+        backend: BackendId(0),
+        shape: Shape {
+            model: ModelId(0),
+            layout: Layout::Split { per_slot: 260_096 },
+            slots: 3,
+            swap: false,
+        },
+        restarted: true,
+        snapshots: None,
+        now,
+    });
+
+    // Conservative byte estimate (363,908) exceeds per_slot (260,096),
+    // but the optimistic lower bound (121,300) fits with plenty of headroom.
+    let commands = scheduler.handle(Event::Arrived {
+        ticket: TicketId(1),
+        demand: Demand {
+            client: gate_core::ClientId(1),
+            class: ClassId(0),
+            model: ModelId(0),
+            prompt: 363_908,
+            prompt_floor: Some(121_300),
+            work: 363_908,
+            generation: 16_384,
+            min_generation: 1,
+            prefix: Prefix::opaque(363_908),
+            exclusive: false,
+            pinned: true,
+        },
+        now,
+    });
+    assert!(
+        commands.iter().any(|cmd| matches!(
+            cmd,
+            Command::Dispatch {
+                ticket: TicketId(1),
+                generation: 16_384,
+                ..
+            }
+        )),
+        "expected dispatch with full 16384 generation, got {commands:?}"
+    );
+
+    // A genuinely oversized prompt whose floor also exceeds per_slot is still refused.
+    let refused = scheduler.handle(Event::Arrived {
+        ticket: TicketId(2),
+        demand: Demand {
+            client: gate_core::ClientId(1),
+            class: ClassId(0),
+            model: ModelId(0),
+            prompt: 900_000,
+            prompt_floor: Some(300_000),
+            work: 900_000,
+            generation: 16_384,
+            min_generation: 1,
+            prefix: Prefix::opaque(900_000),
+            exclusive: false,
+            pinned: true,
+        },
+        now,
+    });
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [Command::Reject {
+                ticket: TicketId(2),
+                rejection: Rejection::TooLarge {
+                    prompt: 300_000,
+                    limit: 260_096,
+                }
+            }]
+        ),
+        "expected TooLarge refusal, got {refused:?}"
+    );
 }
