@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8089,
+  "token": "replace-with-random-shared-secret",
+  "strata_bin": "strata",
+  "strata_url": "http://127.0.0.1:8080",
+  "models": [
+    {
+      "id": "primary-model",
+      "profile": "primary-profile",
+      "aliases": ["default", "coder"]
+    },
+    {
+      "id": "secondary-model",
+      "profile": "secondary-profile",
+      "aliases": ["planner"]
+    }
+  ]
+}
