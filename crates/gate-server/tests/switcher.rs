@@ -385,3 +385,73 @@ async fn without_switcher_config_behavior_is_unchanged() {
         .unwrap();
     assert_eq!(switch.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn switch_waits_for_in_flight_sse_stream_to_complete_before_swapping_backend() {
+    let fake = Fake::start_as("model-alpha", 4096, 2, None, Duration::from_millis(35)).await;
+    let mock = MockSwitcher::start("model-alpha", None, Duration::from_millis(20)).await;
+    let gate = start_gate(&fake, Some(switcher_config(&mock.url, "", Span::secs(0)))).await;
+    let client = reqwest::Client::new();
+
+    // Start a streaming SSE generation on "coder" (model-alpha) taking ~280ms across 8 tokens.
+    let mut stream_resp = client
+        .post(format!("{}/v1/chat/completions", gate.url))
+        .json(&json!({
+            "model": "coder",
+            "messages": [{"role": "user", "content": "stream eight tokens please"}],
+            "max_tokens": 8,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+
+    // Read the first chunk so we know the spawned SSE pump is actively mid-stream.
+    let first_chunk = stream_resp.chunk().await.unwrap().expect("first SSE chunk");
+    assert!(!first_chunk.is_empty());
+
+    // Concurrently fire a request for "planner" (model-beta).
+    let planner_client = client.clone();
+    let planner_url = format!("{}/v1/chat/completions", gate.url);
+    let planner_task = tokio::spawn(async move {
+        planner_client
+            .post(&planner_url)
+            .json(&json!({
+                "model": "planner",
+                "messages": [{"role": "user", "content": "plan after stream finishes"}],
+                "max_tokens": 3,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    // Give planner_task time to reach Switcher::acquire and block on drain.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        mock.state.switch_calls.load(Ordering::SeqCst),
+        0,
+        "must NOT tear down model-alpha while an SSE stream is still pumping!"
+    );
+
+    // Drain the remaining SSE stream on model-alpha and verify it completes cleanly.
+    let mut full_sse = String::from_utf8_lossy(&first_chunk).into_owned();
+    while let Some(chunk) = stream_resp.chunk().await.unwrap() {
+        full_sse.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(
+        full_sse.contains("[DONE]"),
+        "in-flight SSE stream was truncated instead of completing cleanly: {full_sse}"
+    );
+
+    // Now planner_task completes the swap to model-beta and succeeds!
+    let planner_resp = planner_task.await.unwrap();
+    assert_eq!(planner_resp.status(), StatusCode::OK);
+    assert_eq!(mock.state.switch_calls.load(Ordering::SeqCst), 1);
+
+    // Upstream received the first request as live-model-alpha and the second as live-model-beta.
+    let seen = fake.state.seen_models.lock().unwrap().clone();
+    assert_eq!(seen, vec!["live-model-alpha", "live-model-beta"]);
+}
