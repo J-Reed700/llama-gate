@@ -13,6 +13,7 @@ pub(super) struct GenerateRequest {
     pub(super) body: Value,
     pub(super) size: usize,
     pub(super) held: Held,
+    pub(super) model_lease: Option<ModelLease>,
     pub(super) identity: Identity,
     pub(super) model: ModelId,
     pub(super) owns_key: bool,
@@ -169,6 +170,7 @@ fn build_session(
         body,
         size: _,
         held,
+        model_lease,
         identity,
         model,
         owns_key,
@@ -212,6 +214,7 @@ fn build_session(
     });
     let session = Session {
         _held: held,
+        model_lease,
         state,
         config,
         ticket,
@@ -283,6 +286,8 @@ enum PumpAttempt {
 pub(super) struct Session {
     /// Its body's share of the gate's budget, given back when it ends.
     _held: Held,
+    /// Keeps the active `[switcher]` model pinned until this session closes.
+    model_lease: Option<ModelLease>,
     state: Arc<AppState>,
     config: Arc<Config>,
     ticket: TicketId,
@@ -383,6 +388,17 @@ impl Session {
     /// Sends the request to its granted slot, unless it is paused first.
     async fn attempt(&mut self, slot: SlotId, generation: Tokens, exclusive: bool) -> Attempt {
         self.queued += self.waiting_since.elapsed();
+        if let (Some(expected), Some(switcher)) = (
+            self.model_lease.as_ref().and_then(ModelLease::model),
+            self.state.switcher(),
+        ) && switcher
+            .active_model()
+            .is_some_and(|active| !active.eq_ignore_ascii_case(expected))
+        {
+            return Attempt::Failed(format!(
+                "active model switched away from {expected:?} before dispatch"
+            ));
+        }
         let Some(link) = self
             .state
             .backends
@@ -767,6 +783,7 @@ impl Session {
             Some(usage) if outcome == "ok" => self.state.handle.finish(self.ticket, usage, report),
             _ => self.state.handle.withdraw(self.ticket, Some(report)),
         }
+        self.model_lease = None;
     }
 }
 

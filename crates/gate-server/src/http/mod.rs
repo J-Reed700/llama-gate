@@ -12,7 +12,7 @@ use crate::config::{Config, Mode};
 use crate::control::Control;
 use crate::engine::{Arrival, BackendLink, Grant, Handle, Report};
 use crate::models::Models;
-use crate::switcher::{SwitchError, Switcher};
+use crate::switcher::{ModelLease, SwitchError, Switcher};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
@@ -301,26 +301,32 @@ async fn proxy(
             &request_id,
         );
     };
-    if let (Some(switcher), Some(requested)) = (&live.switcher, requested_model.as_deref())
-        && switcher.resolve(requested).is_some()
-    {
-        match switcher.ensure_model(requested, false).await {
-            Ok(outcome) => {
-                if outcome.switched() {
-                    wait_for_backend_ready(&state, Some(model), SWITCH_READY_TIMEOUT).await;
-                }
-                if let Some(live_id) =
-                    resolve_live_model_id(&state, Some(model), switcher, outcome.live_id).await
-                    && let Some(object) = body.as_object_mut()
-                {
-                    object.insert("model".into(), Value::String(live_id));
+    let model_lease = match &live.switcher {
+        Some(switcher) => match requested_model.as_deref() {
+            Some(requested) if switcher.resolve(requested).is_some() => {
+                match switcher.acquire(requested, false).await {
+                    Ok((outcome, lease)) => {
+                        if outcome.switched() {
+                            wait_for_backend_ready(&state, Some(model), SWITCH_READY_TIMEOUT).await;
+                        }
+                        if let Some(live_id) =
+                            resolve_live_model_id(&state, Some(model), switcher, outcome.live_id)
+                                .await
+                            && let Some(object) = body.as_object_mut()
+                        {
+                            object.insert("model".into(), Value::String(live_id));
+                        }
+                        Some(lease)
+                    }
+                    Err(problem) => {
+                        return with_request_id(switch_error_response(problem), &request_id);
+                    }
                 }
             }
-            Err(problem) => {
-                return with_request_id(switch_error_response(problem), &request_id);
-            }
-        }
-    }
+            _ => Some(switcher.lease_current().await),
+        },
+        None => None,
+    };
     // From here the parsed body is all the request needs.
     let size = bytes.len();
     drop(bytes);
@@ -336,6 +342,7 @@ async fn proxy(
         body,
         size,
         held,
+        model_lease,
         identity,
         model,
         owns_key,
@@ -499,6 +506,17 @@ pub(super) fn switch_error_response(problem: SwitchError) -> Response {
             if let Ok(value) = HeaderValue::from_str(&retry_after) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
+            response
+        }
+        SwitchError::Busy { .. } => {
+            let mut response = error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                problem.to_string(),
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
             response
         }
         SwitchError::Transport(_) | SwitchError::Remote { .. } | SwitchError::Protocol(_) => error(
