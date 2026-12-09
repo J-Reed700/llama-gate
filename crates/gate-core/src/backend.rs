@@ -38,6 +38,9 @@ pub(crate) struct Backend {
     pub snapshots: SnapshotIndex,
     /// Partial reuse has not (yet) proven useless on this server.
     pub partial: bool,
+    /// Optional per-backend override for partial reuse (`None` defers to
+    /// `EvictionPolicy::partial`).
+    pub partial_override: Option<bool>,
     pub partial_hits: u32,
     pub partial_misses: u32,
     /// Added to every reservation here: the largest recent excess of a
@@ -68,6 +71,7 @@ impl Backend {
             pool: Pool::new(Layout::Unified { capacity: 0 }, 0),
             snapshots: SnapshotIndex::default(),
             partial: true,
+            partial_override: None,
             partial_hits: 0,
             partial_misses: 0,
             overrun: 0,
@@ -91,6 +95,21 @@ impl Backend {
         self.decode_observed = false;
         self.restore_observed = false;
         self.save_observed = false;
+    }
+
+    /// Clears all learned runtime state (overrun margin, partial-reuse
+    /// probing, and speed/IO telemetry) when a backend restarts or swaps.
+    pub fn reset_learned_state(&mut self) {
+        self.overrun = 0;
+        self.partial = true;
+        self.partial_hits = 0;
+        self.partial_misses = 0;
+        self.reset_telemetry();
+    }
+
+    /// Whether partial prefix reuse is currently permitted on this backend.
+    pub fn partial_enabled(&self, global_partial: bool) -> bool {
+        self.partial_override.unwrap_or(global_partial) && self.partial
     }
 
     pub fn has_speed_estimate(&self) -> bool {

@@ -94,6 +94,12 @@ impl Measurer {
         self.config.namespace = namespace;
     }
 
+    pub fn set_bytes_per_token(&mut self, bytes_per_token: f64) {
+        if bytes_per_token.is_finite() && bytes_per_token > 0.0 {
+            self.config.bytes_per_token = bytes_per_token;
+        }
+    }
+
     /// Where the model's template may be cut for incremental tokenization;
     /// `None` tokenizes every prompt whole.
     pub fn set_boundaries(&mut self, boundaries: Option<Arc<Boundaries>>) {

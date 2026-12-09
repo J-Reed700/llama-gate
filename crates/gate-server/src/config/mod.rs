@@ -507,30 +507,65 @@ impl Default for ObserveConfig {
 }
 
 /// Coordinates on-demand model swaps with an external HTTP switcher service.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SwitcherConfig {
     /// Base URL of the switcher HTTP service (for example `http://127.0.0.1:8089`).
     pub url: String,
     /// Optional shared secret sent in the `X-Switcher-Token` header on `POST /switch`.
-    pub token: String,
-    /// Optional environment variable name holding the shared secret when `token` is empty.
+    /// Accepts a literal value or `"env:VAR"`; redacted in `Debug` and serialization.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_secret"
+    )]
+    pub token: Option<Secret>,
+    /// Optional environment variable name holding the shared secret when `token` is unset.
     pub token_env: String,
     /// HTTP timeout for `POST /switch` requests.
     pub timeout: Span,
+    /// HTTP timeout for `GET /status` probes.
+    pub status_timeout: Span,
+    /// Maximum time to wait for in-flight requests to drain before a switch.
+    /// When unset, defaults to `min(60s, timeout)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_timeout: Option<Span>,
+    /// Maximum time to wait after a switch for the backend watcher and engine
+    /// to observe and apply the newly loaded backend shape.
+    pub ready_timeout: Span,
     /// Minimum time between automatic switches (`0s` disables cooldown).
     pub cooldown: Span,
     /// Models the switcher can load on demand.
     pub models: Vec<SwitcherModel>,
 }
 
+/// Default cap for drain waiting when `switcher.drain_timeout` is unset.
+pub const DEFAULT_SWITCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn deserialize_optional_secret<'de, D>(deserializer: D) -> Result<Option<Secret>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(text) if text.is_empty() => Ok(None),
+        Some(text) => Secret::parse(&text)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 impl Default for SwitcherConfig {
     fn default() -> Self {
         Self {
             url: String::new(),
-            token: String::new(),
+            token: None,
             token_env: String::new(),
             timeout: Span::secs(210),
+            status_timeout: Span::secs(5),
+            drain_timeout: None,
+            ready_timeout: Span::secs(15),
             cooldown: Span::secs(0),
             models: Vec::new(),
         }
@@ -540,8 +575,10 @@ impl Default for SwitcherConfig {
 impl SwitcherConfig {
     /// Resolves the shared secret from `token`, falling back to `token_env`.
     pub fn resolved_token(&self) -> Option<String> {
-        if !self.token.is_empty() {
-            return Some(self.token.clone());
+        if let Some(plain) = self.token.as_ref().and_then(Secret::reveal)
+            && !plain.is_empty()
+        {
+            return Some(plain.to_owned());
         }
         if !self.token_env.is_empty() {
             return std::env::var(&self.token_env)
@@ -550,16 +587,93 @@ impl SwitcherConfig {
         }
         None
     }
+
+    /// Effective timeout for waiting on in-flight leases to drain before a swap.
+    pub fn effective_drain_timeout(&self) -> Duration {
+        self.drain_timeout
+            .map(|span| span.0)
+            .unwrap_or_else(|| DEFAULT_SWITCHER_DRAIN_TIMEOUT.min(self.timeout.0))
+    }
+
+    /// Resolves a model ID or alias (case-insensitively) to its configured entry.
+    pub fn resolve_model(&self, model: &str) -> Option<&SwitcherModel> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.models
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                self.models.iter().find(|entry| {
+                    entry
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+                })
+            })
+    }
+
+    /// Matches a backend's active model or reported `/props` names to a
+    /// configured [`SwitcherModel`] so per-model KV/eviction overrides apply.
+    pub fn resolve_for_backend(
+        &self,
+        active_model: Option<&str>,
+        reported_model: Option<&str>,
+        reported_alias: Option<&str>,
+    ) -> Option<&SwitcherModel> {
+        if let Some(active) = active_model
+            && let Some(entry) = self.resolve_model(active)
+        {
+            return Some(entry);
+        }
+        for raw in [reported_alias, reported_model].into_iter().flatten() {
+            if let Some(entry) = self.resolve_model(raw) {
+                return Some(entry);
+            }
+            for candidate in crate::models::reported_names(raw) {
+                if let Some(entry) = self.resolve_model(&candidate) {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether any configured model explicitly requests `eviction_mode = "swap"`.
+    pub fn any_model_swaps(&self) -> bool {
+        self.models
+            .iter()
+            .any(|model| model.eviction_mode == Some(EvictionMode::Swap))
+    }
 }
 
 /// One model managed by the external switcher.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SwitcherModel {
     /// Canonical model ID advertised in `/v1/models` and sent to `POST /switch`.
     pub id: String,
     /// Alternative names or role labels that resolve to this model (case-insensitive).
     pub aliases: Vec<String>,
+    /// Optional per-model KV layout override (`unified` or `split`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutKind>,
+    /// Optional per-model KV capacity override (`0` discovers from the server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u64>,
+    /// Optional per-model KV safety margin override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<u64>,
+    /// Optional per-model eviction mode override (`swap` or `discard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eviction_mode: Option<EvictionMode>,
+    /// Optional per-model partial prefix reuse override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_reuse: Option<bool>,
+    /// Optional per-model fallback bytes-per-token estimate when `/tokenize` is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_token: Option<f64>,
 }
 
 impl Config {
@@ -973,5 +1087,95 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(dup_alias.contains("collides"), "{dup_alias}");
+    }
+
+    #[test]
+    fn switcher_token_is_redacted_and_per_model_overrides_validate() {
+        let config = Config::from_toml(
+            r#"
+            [switcher]
+            url = "http://127.0.0.1:8089"
+            token = "super-secret-switcher-token"
+            timeout = "180s"
+            status_timeout = "3s"
+            drain_timeout = "45s"
+            ready_timeout = "10s"
+            models = [
+                { id = "strata-35b", aliases = ["coder"], layout = "split", capacity = 262144, margin = 1024, eviction_mode = "discard", partial_reuse = false, bytes_per_token = 3.0 },
+                { id = "llama-27b", aliases = ["planner"], layout = "unified", capacity = 0, margin = 512, eviction_mode = "swap", partial_reuse = true, bytes_per_token = 2.5 },
+            ]
+            "#,
+        )
+        .unwrap();
+        let switcher = config.switcher.as_ref().unwrap();
+        assert_eq!(
+            switcher.resolved_token().as_deref(),
+            Some("super-secret-switcher-token")
+        );
+        assert_eq!(switcher.status_timeout.0, Duration::from_secs(3));
+        assert_eq!(switcher.effective_drain_timeout(), Duration::from_secs(45));
+        assert_eq!(switcher.ready_timeout.0, Duration::from_secs(10));
+        assert_eq!(switcher.models[0].layout, Some(LayoutKind::Split));
+        assert_eq!(switcher.models[0].capacity, Some(262_144));
+        assert_eq!(
+            switcher.models[0].eviction_mode,
+            Some(EvictionMode::Discard)
+        );
+        assert_eq!(switcher.models[0].partial_reuse, Some(false));
+        assert_eq!(switcher.models[1].layout, Some(LayoutKind::Unified));
+        assert_eq!(switcher.models[1].capacity, Some(0));
+        assert_eq!(switcher.models[1].eviction_mode, Some(EvictionMode::Swap));
+        assert!(switcher.any_model_swaps());
+
+        // Plaintext secret MUST NOT appear in Debug or TOML serialization!
+        let debug_str = format!("{switcher:?}");
+        assert!(
+            !debug_str.contains("super-secret-switcher-token"),
+            "Debug leaked switcher token: {debug_str}"
+        );
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(
+            !serialized.contains("super-secret-switcher-token"),
+            "Serialize leaked switcher token: {serialized}"
+        );
+
+        // Empty token string is accepted as None for backward compatibility.
+        let empty_tok =
+            Config::from_toml("[switcher]\nurl = \"http://127.0.0.1:8089\"\ntoken = \"\"\n")
+                .unwrap();
+        assert!(empty_tok.switcher.unwrap().token.is_none());
+
+        // Digest token is refused because the switcher needs the plain token.
+        let digest_err = Config::from_toml(
+            "[switcher]\nurl = \"http://127.0.0.1:8089\"\ntoken = \"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(digest_err.contains("switcher.token"), "{digest_err}");
+
+        // Invalid per-model overrides and zero timeouts are rejected.
+        let bad_bpt = Config::from_toml(
+            "[switcher]\nurl = \"http://127.0.0.1:8089\"\nmodels = [{ id = \"m\", bytes_per_token = 0.0 }]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad_bpt.contains("bytes_per_token"), "{bad_bpt}");
+
+        let bad_margin = Config::from_toml(
+            "[switcher]\nurl = \"http://127.0.0.1:8089\"\nmodels = [{ id = \"m\", capacity = 4096, margin = 4096 }]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad_margin.contains("margin"), "{bad_margin}");
+
+        let bad_status_timeout = Config::from_toml(
+            "[switcher]\nurl = \"http://127.0.0.1:8089\"\nstatus_timeout = \"0s\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_status_timeout.contains("status_timeout"),
+            "{bad_status_timeout}"
+        );
     }
 }
