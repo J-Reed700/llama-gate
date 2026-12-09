@@ -219,6 +219,16 @@ impl Scheduler {
         self.backend(backend).is_some_and(|backend| backend.swap)
     }
 
+    /// Sets an optional per-backend partial prefix reuse override (`None` defers
+    /// to [`EvictionPolicy::partial`]).
+    pub fn set_partial_reuse(&mut self, backend: BackendId, enabled: Option<bool>) {
+        let index = usize::from(backend.0);
+        if self.backends.len() <= index {
+            self.backends.resize_with(index + 1, Backend::unknown);
+        }
+        self.backends[index].partial_override = enabled;
+    }
+
     pub fn snapshots(&self, backend: BackendId) -> Option<&SnapshotIndex> {
         self.backend(backend).map(|backend| &backend.snapshots)
     }
@@ -989,13 +999,10 @@ impl Scheduler {
             backend.known = true;
             backend.model = shape.model;
             backend.swap = shape.swap;
-            if changed {
-                // Another server may rewind differently: learn afresh.
-                backend.partial = true;
-                backend.partial_hits = 0;
-                backend.partial_misses = 0;
-                backend.reset_telemetry();
-            }
+            // A restarted or reshaped server (including a same-slot-count model
+            // swap) may have completely different overrun, rewind, and speed
+            // characteristics: clear all learned state and learn afresh.
+            backend.reset_learned_state();
             for (slot, state) in previous.slots.into_iter().enumerate() {
                 match state {
                     // Its finish (or failure) will still be reported, and if

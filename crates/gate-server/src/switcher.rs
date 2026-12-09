@@ -12,13 +12,14 @@
 //! already-active models return immediately with zero network overhead, and an
 //! optional cooldown prevents thrashing between models.
 use crate::config::{SwitcherConfig, SwitcherModel};
+use crate::metrics::{Metrics, Timing, labels};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tracing::{info, warn};
 
 /// Header carrying the optional shared secret on `POST /switch`.
@@ -58,22 +59,49 @@ pub trait SwitchTransport: Send + Sync + fmt::Debug {
     fn switch<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Result<RemoteSwitch, SwitchError>>;
 }
 
+/// Synchronizes backend watchers and the scheduling engine after a model swap
+/// completes so callers only proceed once `Measurer` and `Scheduler` reflect
+/// the newly loaded backend shape.
+pub trait BackendSync: Send + Sync + fmt::Debug {
+    fn sync_after_switch<'a>(
+        &'a self,
+        model: &'a str,
+        switched: bool,
+        timeout: Duration,
+    ) -> BoxFuture<'a, ()>;
+}
+
 /// HTTP implementation of [`SwitchTransport`].
-#[derive(Debug)]
 pub struct HttpTransport {
     base_url: String,
     token: Option<String>,
+    status_timeout: Duration,
+    switch_timeout: Duration,
     client: reqwest::Client,
+}
+
+impl fmt::Debug for HttpTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpTransport")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("status_timeout", &self.status_timeout)
+            .field("switch_timeout", &self.switch_timeout)
+            .finish()
+    }
 }
 
 impl HttpTransport {
     pub fn new(config: &SwitcherConfig) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
-            .timeout(config.timeout.0)
+            .connect_timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {
             base_url: config.url.trim_end_matches('/').to_owned(),
             token: config.resolved_token(),
+            status_timeout: config.status_timeout.0,
+            switch_timeout: config.timeout.0,
             client,
         })
     }
@@ -86,6 +114,7 @@ impl SwitchTransport for HttpTransport {
             let response = self
                 .client
                 .get(&url)
+                .timeout(self.status_timeout)
                 .send()
                 .await
                 .map_err(|error| SwitchError::Transport(error.to_string()))?;
@@ -110,6 +139,7 @@ impl SwitchTransport for HttpTransport {
             let mut request = self
                 .client
                 .post(&url)
+                .timeout(self.switch_timeout)
                 .json(&serde_json::json!({ "model": model }));
             if let Some(token) = &self.token {
                 request = request.header(SWITCHER_TOKEN_HEADER, token);
@@ -252,22 +282,117 @@ pub struct SwitcherStatus {
 struct InnerState {
     active_model: Option<String>,
     live_model_id: Option<String>,
+    /// Monotonic epoch incremented on every model change or cache invalidation,
+    /// guarding asynchronous `/v1/models` probes against writing stale IDs.
+    epoch: u64,
     switching_to: Option<String>,
     last_switch: Option<Instant>,
     in_flight: usize,
 }
 
 #[derive(Debug, Default)]
-struct LeaseTracker {
+pub(crate) struct LeaseTracker {
     inner: Mutex<InnerState>,
     drained: Notify,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl LeaseTracker {
+    fn new(metrics: Option<Arc<Metrics>>) -> Self {
+        Self {
+            inner: Mutex::new(InnerState::default()),
+            drained: Notify::new(),
+            metrics,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, InnerState> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn publish_in_flight(&self, count: usize) {
+        if let Some(metrics) = &self.metrics {
+            metrics.set(
+                "llama_gate_switcher_in_flight_leases",
+                String::new(),
+                count as f64,
+            );
+        }
+    }
+
+    fn acquire_lease(self: &Arc<Self>, model: Option<String>) -> ModelLease {
+        let count = {
+            let mut inner = self.lock();
+            inner.in_flight += 1;
+            inner.in_flight
+        };
+        self.publish_in_flight(count);
+        ModelLease {
+            tracker: self.clone(),
+            model,
+        }
+    }
+}
+
+/// Shared lease tracker and switch mutex preserved across configuration
+/// reloads (`POST /gate/reload`, `SIGHUP`) so active streams remain protected.
+#[derive(Debug, Default)]
+pub(crate) struct SwitcherSharedState {
+    tracker: Arc<LeaseTracker>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    metrics: Option<Arc<Metrics>>,
+}
+
+impl SwitcherSharedState {
+    pub(crate) fn new(metrics: Option<Arc<Metrics>>) -> Self {
+        Self {
+            tracker: Arc::new(LeaseTracker::new(metrics.clone())),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            metrics,
+        }
+    }
+
+    pub(crate) fn active_model(&self) -> Option<String> {
+        self.tracker.lock().active_model.clone()
+    }
+
+    /// Reconciles cached switcher state when a backend watcher observes a model
+    /// change that happened outside `Switcher` (e.g. manual host swap).
+    pub(crate) fn reconcile_external(
+        &self,
+        config: &SwitcherConfig,
+        reported_names: &[String],
+        live_id: Option<String>,
+    ) {
+        let mut inner = self.tracker.lock();
+        if inner.switching_to.is_some() {
+            return;
+        }
+        let matched = reported_names
+            .iter()
+            .find_map(|name| config.resolve_model(name))
+            .map(|entry| entry.id.clone());
+        let live_id = live_id.filter(|value| !value.is_empty());
+        match matched {
+            Some(canonical) => {
+                if inner.active_model.as_deref() != Some(canonical.as_str()) {
+                    inner.active_model = Some(canonical);
+                    inner.live_model_id = live_id;
+                    inner.epoch = inner.epoch.wrapping_add(1);
+                } else if inner.live_model_id.is_none() && live_id.is_some() {
+                    inner.live_model_id = live_id;
+                }
+            }
+            None => {
+                if inner.active_model.is_some() || inner.live_model_id.is_some() {
+                    inner.active_model = None;
+                    inner.live_model_id = None;
+                    inner.epoch = inner.epoch.wrapping_add(1);
+                }
+            }
+        }
     }
 }
 
@@ -292,23 +417,27 @@ impl ModelLease {
 
 impl Drop for ModelLease {
     fn drop(&mut self) {
-        let notify = {
+        let (count, notify) = {
             let mut inner = self.tracker.lock();
             inner.in_flight = inner.in_flight.saturating_sub(1);
-            inner.in_flight == 0
+            (inner.in_flight, inner.in_flight == 0)
         };
+        self.tracker.publish_in_flight(count);
         if notify {
             self.tracker.drained.notify_waiters();
         }
     }
 }
 
-/// Coordinates on-demand model swaps with serialized locking, active-session
-/// draining, caching, and cooldown enforcement.
+/// Coordinates on-demand model swaps with serialized locking, detached swap
+/// execution, active-session draining, watcher/engine synchronization, caching,
+/// and cooldown enforcement.
 pub struct Switcher {
     config: SwitcherConfig,
     transport: Arc<dyn SwitchTransport>,
-    lock: tokio::sync::Mutex<()>,
+    sync: Option<Arc<dyn BackendSync>>,
+    metrics: Option<Arc<Metrics>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     tracker: Arc<LeaseTracker>,
 }
 
@@ -337,25 +466,56 @@ impl Switcher {
         Self {
             config,
             transport,
-            lock: tokio::sync::Mutex::new(()),
+            sync: None,
+            metrics: None,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
             tracker: Arc::new(LeaseTracker::default()),
         }
     }
 
+    /// Creates a new switcher sharing its lease tracker, switch lock, backend
+    /// synchronization barrier, and metrics with the running gate (preserving
+    /// active leases across configuration reloads).
+    pub(crate) fn with_runtime(
+        config: SwitcherConfig,
+        transport: Arc<dyn SwitchTransport>,
+        shared: &SwitcherSharedState,
+        sync: Option<Arc<dyn BackendSync>>,
+    ) -> Self {
+        // If a reload removed the previously cached active model from the
+        // configured list, clear only the cached model identity without
+        // disturbing `in_flight` leases or `switching_to`.
+        {
+            let mut inner = shared.tracker.lock();
+            if inner.switching_to.is_none()
+                && let Some(active) = inner.active_model.as_deref()
+                && config.resolve_model(active).is_none()
+            {
+                inner.active_model = None;
+                inner.live_model_id = None;
+                inner.epoch = inner.epoch.wrapping_add(1);
+            }
+        }
+        Self {
+            config,
+            transport,
+            sync,
+            metrics: shared.metrics.clone(),
+            lock: shared.lock.clone(),
+            tracker: shared.tracker.clone(),
+        }
+    }
+
+    /// Attaches a [`BackendSync`] barrier invoked under the switch lock after
+    /// each swap.
+    pub fn with_sync(mut self, sync: Arc<dyn BackendSync>) -> Self {
+        self.sync = Some(sync);
+        self
+    }
+
     /// Resolves a model ID or alias (case-insensitively) to its configured entry.
     pub fn resolve(&self, model: &str) -> Option<&SwitcherModel> {
-        self.config
-            .models
-            .iter()
-            .find(|entry| entry.id.eq_ignore_ascii_case(model))
-            .or_else(|| {
-                self.config.models.iter().find(|entry| {
-                    entry
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.eq_ignore_ascii_case(model))
-                })
-            })
+        self.config.resolve_model(model)
     }
 
     /// Configured canonical model IDs advertised in `/v1/models`.
@@ -382,13 +542,62 @@ impl Switcher {
         self.tracker.lock().live_model_id.clone()
     }
 
-    /// Updates the cached backend live model ID (for example after querying
-    /// `/v1/models` on the backend when the switcher does not report `live_id`).
-    pub fn set_live_model_id(&self, id: String) {
+    /// Current model epoch, incremented whenever the active model changes or
+    /// is invalidated.
+    pub fn epoch(&self) -> u64 {
+        self.tracker.lock().epoch
+    }
+
+    /// Updates the cached backend live model ID only if `expected_epoch` still
+    /// matches the current epoch (preventing stale `/v1/models` probes from
+    /// overwriting a newer model's live ID after a swap).
+    pub fn set_live_model_id_for_epoch(&self, expected_epoch: u64, id: String) -> bool {
         if id.is_empty() {
+            return false;
+        }
+        let mut inner = self.tracker.lock();
+        if inner.epoch != expected_epoch {
+            return false;
+        }
+        inner.live_model_id = Some(id);
+        true
+    }
+
+    /// Updates the cached backend live model ID using the current epoch.
+    pub fn set_live_model_id(&self, id: String) {
+        let epoch = self.epoch();
+        let _ = self.set_live_model_id_for_epoch(epoch, id);
+    }
+
+    /// Reconciles cached state when an external swap is observed on the backend.
+    pub fn reconcile_external(&self, reported_names: &[String], live_id: Option<String>) {
+        let mut inner = self.tracker.lock();
+        if inner.switching_to.is_some() {
             return;
         }
-        self.tracker.lock().live_model_id = Some(id);
+        let matched = reported_names
+            .iter()
+            .find_map(|name| self.resolve(name))
+            .map(|entry| entry.id.clone());
+        let live_id = live_id.filter(|value| !value.is_empty());
+        match matched {
+            Some(canonical) => {
+                if inner.active_model.as_deref() != Some(canonical.as_str()) {
+                    inner.active_model = Some(canonical);
+                    inner.live_model_id = live_id;
+                    inner.epoch = inner.epoch.wrapping_add(1);
+                } else if inner.live_model_id.is_none() && live_id.is_some() {
+                    inner.live_model_id = live_id;
+                }
+            }
+            None => {
+                if inner.active_model.is_some() || inner.live_model_id.is_some() {
+                    inner.active_model = None;
+                    inner.live_model_id = None;
+                    inner.epoch = inner.epoch.wrapping_add(1);
+                }
+            }
+        }
     }
 
     /// Model currently being switched to, if a switch is in flight.
@@ -418,24 +627,33 @@ impl Switcher {
     }
 
     /// Acquires a [`ModelLease`] on whatever model is currently active (waiting
-    /// if a switch is already in progress), used for requests that omit `"model"`.
+    /// if a switch is already in progress), used for requests that omit `"model"`
+    /// or pass through without naming a switchable model.
     pub async fn lease_current(&self) -> ModelLease {
         {
             let mut inner = self.tracker.lock();
             if inner.switching_to.is_none() {
                 inner.in_flight += 1;
+                let count = inner.in_flight;
+                let model = inner.active_model.clone();
+                drop(inner);
+                self.tracker.publish_in_flight(count);
                 return ModelLease {
                     tracker: self.tracker.clone(),
-                    model: inner.active_model.clone(),
+                    model,
                 };
             }
         }
         let _guard = self.lock.lock().await;
-        let mut inner = self.tracker.lock();
-        inner.in_flight += 1;
+        let (count, model) = {
+            let mut inner = self.tracker.lock();
+            inner.in_flight += 1;
+            (inner.in_flight, inner.active_model.clone())
+        };
+        self.tracker.publish_in_flight(count);
         ModelLease {
             tracker: self.tracker.clone(),
-            model: inner.active_model.clone(),
+            model,
         }
     }
 
@@ -452,13 +670,7 @@ impl Switcher {
         let model = outcome.model.clone();
         Ok((
             outcome,
-            lease.unwrap_or_else(|| {
-                self.tracker.lock().in_flight += 1;
-                ModelLease {
-                    tracker: self.tracker.clone(),
-                    model: Some(model),
-                }
-            }),
+            lease.unwrap_or_else(|| self.tracker.acquire_lease(Some(model))),
         ))
     }
 
@@ -490,9 +702,11 @@ impl Switcher {
             return Ok(hit);
         }
 
-        let _guard = self.lock.lock().await;
+        let guard = self.lock.clone().lock_owned().await;
 
-        // Re-check under the serialized lock in case a prior caller just switched to `target_id`.
+        // Re-check under the serialized lock in case a prior caller (or its
+        // detached switch task) just switched to `target_id` and finished
+        // synchronizing `Engine` + `Measurer`.
         if let Some(hit) = self.try_acquire_active(&target_id, take_lease, false) {
             return Ok(hit);
         }
@@ -509,6 +723,7 @@ impl Switcher {
                                 .resolve(&active)
                                 .map_or(active, |entry| entry.id.clone());
                             inner.active_model = Some(canonical);
+                            inner.epoch = inner.epoch.wrapping_add(1);
                         }
                         if let Some(live) = remote.live_model_id.filter(|value| !value.is_empty()) {
                             inner.live_model_id = Some(live);
@@ -533,6 +748,7 @@ impl Switcher {
         {
             let elapsed = last.elapsed();
             if elapsed < cooldown {
+                self.record_outcome(&target_id, "cooldown");
                 return Err(SwitchError::Cooldown {
                     active: self.active_model(),
                     requested: target_id,
@@ -541,53 +757,120 @@ impl Switcher {
             }
         }
 
-        let _in_flight = SwitchingGuard::new(&self.tracker, target_id.clone());
+        let switching_guard = SwitchingGuard::new(self.tracker.clone(), target_id.clone());
 
         // Drain all active sessions on the previous model before tearing down the engine.
-        self.wait_for_drain(&target_id).await?;
-
-        info!(model = %target_id, force, "requesting model switch");
-        let started = Instant::now();
-        let remote = self.transport.switch(&target_id).await?;
-        let elapsed_s = remote
-            .elapsed_s
-            .unwrap_or_else(|| started.elapsed().as_secs_f64());
-
-        let switched = !remote.status.eq_ignore_ascii_case("already_active");
-        let resolved_model = remote
-            .model
-            .filter(|value| !value.is_empty())
-            .map(|value| self.resolve(&value).map_or(value, |entry| entry.id.clone()))
-            .unwrap_or_else(|| target_id.clone());
-        let live_id = remote.live_id.filter(|value| !value.is_empty());
-
-        let lease = {
-            let mut inner = self.tracker.lock();
-            inner.active_model = Some(resolved_model.clone());
-            inner.live_model_id = live_id.clone();
-            if switched {
-                inner.last_switch = Some(Instant::now());
-            }
-            take_lease.then(|| {
-                inner.in_flight += 1;
-                ModelLease {
-                    tracker: self.tracker.clone(),
-                    model: Some(resolved_model.clone()),
-                }
-            })
-        };
-
-        if switched {
-            info!(
-                model = %resolved_model,
-                live_id = ?live_id,
-                elapsed_s,
-                "model switch completed"
+        let drain_started = Instant::now();
+        let waited_for_drain = self.in_flight() > 0;
+        if let Err(problem) = self.wait_for_drain(&target_id).await {
+            self.record_outcome(&target_id, "busy");
+            return Err(problem);
+        }
+        if waited_for_drain && let Some(metrics) = &self.metrics {
+            metrics.observe(
+                Timing::ModelSwitchDrain,
+                drain_started.elapsed().as_secs_f64(),
             );
         }
 
-        Ok((
-            SwitchOutcome {
+        info!(model = %target_id, force, "requesting model switch");
+
+        // Run the actual host switch + watcher/engine synchronization barrier
+        // in a detached task that owns the lock and `SwitchingGuard`. Even if
+        // the originating HTTP handler is dropped mid-swap, the task finishes
+        // updating `active_model`, `live_model_id`, `epoch`, and `Engine`
+        // before releasing the lock to coalesced waiters.
+        let transport = self.transport.clone();
+        let sync = self.sync.clone();
+        let tracker = self.tracker.clone();
+        let metrics = self.metrics.clone();
+        let config = self.config.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _switching = switching_guard;
+            let started = Instant::now();
+            let remote = match transport.switch(&target_id).await {
+                Ok(remote) => remote,
+                Err(error) => {
+                    {
+                        let mut inner = tracker.lock();
+                        inner.active_model = None;
+                        inner.live_model_id = None;
+                        inner.epoch = inner.epoch.wrapping_add(1);
+                    }
+                    if let Some(metrics) = &metrics {
+                        metrics.count(
+                            "llama_gate_model_switches_total",
+                            labels(&[("model", &target_id), ("outcome", "error")]),
+                            1,
+                        );
+                    }
+                    let _ = tx.send(Err(error));
+                    return;
+                }
+            };
+
+            let switched = !remote.status.eq_ignore_ascii_case("already_active");
+            let resolved_model = remote
+                .model
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    config
+                        .resolve_model(&value)
+                        .map_or(value, |entry| entry.id.clone())
+                })
+                .unwrap_or_else(|| target_id.clone());
+            let live_id = remote.live_id.filter(|value| !value.is_empty());
+
+            // Update active model & epoch BEFORE triggering Watcher/Engine sync
+            // so per-model overrides resolve for the newly activated model.
+            {
+                let mut inner = tracker.lock();
+                inner.active_model = Some(resolved_model.clone());
+                inner.live_model_id = live_id.clone();
+                inner.epoch = inner.epoch.wrapping_add(1);
+                if switched {
+                    inner.last_switch = Some(Instant::now());
+                }
+            }
+
+            if let Some(sync) = &sync {
+                sync.sync_after_switch(&resolved_model, switched, config.ready_timeout.0)
+                    .await;
+            }
+
+            let total_elapsed = started.elapsed();
+            let elapsed_s = remote.elapsed_s.unwrap_or(total_elapsed.as_secs_f64());
+
+            if let Some(metrics) = &metrics {
+                let outcome_label = if switched {
+                    "switched"
+                } else {
+                    "already_active"
+                };
+                metrics.count(
+                    "llama_gate_model_switches_total",
+                    labels(&[("model", &resolved_model), ("outcome", outcome_label)]),
+                    1,
+                );
+                if switched {
+                    metrics.observe(Timing::ModelSwitch, total_elapsed.as_secs_f64());
+                }
+            }
+
+            let lease = take_lease.then(|| tracker.acquire_lease(Some(resolved_model.clone())));
+
+            if switched {
+                info!(
+                    model = %resolved_model,
+                    live_id = ?live_id,
+                    elapsed_s,
+                    "model switch completed"
+                );
+            }
+
+            let outcome = SwitchOutcome {
                 status: if switched {
                     SwitchStatus::Switched
                 } else {
@@ -596,9 +879,28 @@ impl Switcher {
                 model: resolved_model,
                 live_id,
                 elapsed_s,
-            },
-            lease,
-        ))
+            };
+            // If the originating caller disconnected mid-swap, `tx.send` returns
+            // `Err((outcome, lease))` which immediately drops `lease` so no
+            // in-flight lease is leaked.
+            let _ = tx.send(Ok((outcome, lease)));
+        });
+
+        rx.await.unwrap_or_else(|_| {
+            Err(SwitchError::Transport(
+                "detached model switch task aborted".into(),
+            ))
+        })
+    }
+
+    fn record_outcome(&self, model: &str, outcome: &str) {
+        if let Some(metrics) = &self.metrics {
+            metrics.count(
+                "llama_gate_model_switches_total",
+                labels(&[("model", model), ("outcome", outcome)]),
+                1,
+            );
+        }
     }
 
     fn try_acquire_active(
@@ -607,28 +909,37 @@ impl Switcher {
         take_lease: bool,
         require_not_switching: bool,
     ) -> Option<(SwitchOutcome, Option<ModelLease>)> {
-        let mut inner = self.tracker.lock();
-        if require_not_switching && inner.switching_to.is_some() {
-            return None;
-        }
-        let matches = inner
-            .active_model
-            .as_deref()
-            .is_some_and(|active| active.eq_ignore_ascii_case(target_id));
-        if !matches {
-            return None;
-        }
-        let live_id = inner.live_model_id.clone();
-        let canonical = inner
-            .active_model
-            .clone()
-            .unwrap_or_else(|| target_id.to_owned());
-        let lease = take_lease.then(|| {
-            inner.in_flight += 1;
-            ModelLease {
-                tracker: self.tracker.clone(),
-                model: Some(canonical.clone()),
+        let (canonical, live_id, count) = {
+            let mut inner = self.tracker.lock();
+            if require_not_switching && inner.switching_to.is_some() {
+                return None;
             }
+            let matches = inner
+                .active_model
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(target_id));
+            if !matches {
+                return None;
+            }
+            let live_id = inner.live_model_id.clone();
+            let canonical = inner
+                .active_model
+                .clone()
+                .unwrap_or_else(|| target_id.to_owned());
+            let count = if take_lease {
+                inner.in_flight += 1;
+                Some(inner.in_flight)
+            } else {
+                None
+            };
+            (canonical, live_id, count)
+        };
+        if let Some(count) = count {
+            self.tracker.publish_in_flight(count);
+        }
+        let lease = take_lease.then(|| ModelLease {
+            tracker: self.tracker.clone(),
+            model: Some(canonical.clone()),
         });
         Some((
             SwitchOutcome {
@@ -642,7 +953,7 @@ impl Switcher {
     }
 
     async fn wait_for_drain(&self, target_id: &str) -> Result<(), SwitchError> {
-        let timeout = self.config.timeout.0;
+        let timeout = self.config.effective_drain_timeout();
         let deadline = Instant::now() + timeout;
         loop {
             let notified = self.tracker.drained.notified();
@@ -685,19 +996,19 @@ impl Switcher {
     }
 }
 
-/// Clears `switching_to` on drop, even if the switch future fails or is cancelled.
-struct SwitchingGuard<'a> {
-    tracker: &'a LeaseTracker,
+/// Clears `switching_to` on drop, even if the switch task fails or panics.
+struct SwitchingGuard {
+    tracker: Arc<LeaseTracker>,
 }
 
-impl<'a> SwitchingGuard<'a> {
-    fn new(tracker: &'a LeaseTracker, target: String) -> Self {
+impl SwitchingGuard {
+    fn new(tracker: Arc<LeaseTracker>, target: String) -> Self {
         tracker.lock().switching_to = Some(target);
         Self { tracker }
     }
 }
 
-impl Drop for SwitchingGuard<'_> {
+impl Drop for SwitchingGuard {
     fn drop(&mut self) {
         self.tracker.lock().switching_to = None;
     }
@@ -771,18 +1082,23 @@ mod tests {
     fn test_config(cooldown: Span) -> SwitcherConfig {
         SwitcherConfig {
             url: "http://127.0.0.1:8089".into(),
-            token: String::new(),
+            token: None,
             token_env: String::new(),
             timeout: Span::secs(30),
+            status_timeout: Span::secs(5),
+            drain_timeout: None,
+            ready_timeout: Span::secs(5),
             cooldown,
             models: vec![
                 SwitcherModel {
                     id: "model-alpha".into(),
                     aliases: vec!["coder".into(), "default".into()],
+                    ..SwitcherModel::default()
                 },
                 SwitcherModel {
                     id: "model-beta".into(),
                     aliases: vec!["planner".into(), "architect".into()],
+                    ..SwitcherModel::default()
                 },
             ],
         }
@@ -969,5 +1285,192 @@ mod tests {
         assert_eq!(hit.status, SwitchStatus::AlreadyActive);
         drop(second_lease);
         drop(held_lease);
+    }
+
+    #[derive(Debug)]
+    struct GateSyncMock {
+        delay: Duration,
+        calls: AtomicUsize,
+        completed: AtomicUsize,
+    }
+
+    impl GateSyncMock {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                calls: AtomicUsize::new(0),
+                completed: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BackendSync for GateSyncMock {
+        fn sync_after_switch<'a>(
+            &'a self,
+            _model: &'a str,
+            _switched: bool,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                self.completed.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_switch_completes_when_caller_cancels_and_syncs_coalesced_waiters() {
+        let transport = Arc::new(MockTransport::new(
+            Some("model-alpha"),
+            Duration::from_millis(80),
+        ));
+        let sync = Arc::new(GateSyncMock::new(Duration::from_millis(60)));
+        let switcher = Arc::new(
+            Switcher::with_transport(test_config(Span::secs(0)), transport.clone())
+                .with_sync(sync.clone()),
+        );
+
+        // Prime cache with model-alpha.
+        assert_eq!(
+            switcher.ensure_model("coder", false).await.unwrap().model,
+            "model-alpha"
+        );
+
+        // Start Caller A switching to model-beta, then abort Caller A mid-swap!
+        let s_a = switcher.clone();
+        let caller_a = tokio::spawn(async move { s_a.acquire("planner", false).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(switcher.switching_to().as_deref(), Some("model-beta"));
+
+        // Caller B coalesces while Caller A's swap is in flight.
+        let s_b = switcher.clone();
+        let caller_b = tokio::spawn(async move { s_b.acquire("planner", false).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Drop Caller A mid-swap (simulating HTTP client disconnect!).
+        caller_a.abort();
+        let _ = caller_a.await;
+
+        // Caller B MUST wait for the detached task to complete BOTH transport.switch
+        // AND BackendSync before proceeding!
+        let (outcome_b, lease_b) = caller_b.await.unwrap();
+        assert_eq!(outcome_b.model, "model-beta");
+        assert_eq!(outcome_b.live_id.as_deref(), Some("live/model-beta"));
+        assert_eq!(
+            sync.completed.load(Ordering::SeqCst),
+            1,
+            "coalesced waiter must not proceed until BackendSync completed"
+        );
+        assert_eq!(transport.switch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(switcher.active_model().as_deref(), Some("model-beta"));
+        assert!(switcher.switching_to().is_none());
+        // Only Caller B's lease is held; Caller A's lease was dropped on send error!
+        assert_eq!(switcher.in_flight(), 1);
+        drop(lease_b);
+        assert_eq!(switcher.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn epoch_guard_rejects_stale_live_id_and_external_reconcile_bumps_epoch() {
+        let transport = Arc::new(MockTransport::new(Some("model-alpha"), Duration::ZERO));
+        let switcher = Switcher::with_transport(test_config(Span::secs(0)), transport);
+
+        let _ = switcher.ensure_model("coder", false).await.unwrap();
+        let epoch_alpha = switcher.epoch();
+
+        // Switch to model-beta -> epoch advances.
+        let _ = switcher.ensure_model("planner", false).await.unwrap();
+        let epoch_beta = switcher.epoch();
+        assert!(epoch_beta > epoch_alpha);
+
+        // Stale /v1/models write from alpha's epoch is rejected.
+        assert!(!switcher.set_live_model_id_for_epoch(epoch_alpha, "stale-alpha".into()));
+        assert_eq!(switcher.live_model_id().as_deref(), Some("live/model-beta"));
+
+        // Current epoch write succeeds.
+        assert!(switcher.set_live_model_id_for_epoch(epoch_beta, "fresh-beta".into()));
+        assert_eq!(switcher.live_model_id().as_deref(), Some("fresh-beta"));
+
+        // External swap back to alpha reconciles active_model & advances epoch.
+        switcher.reconcile_external(&["model-alpha".into()], Some("ext-alpha".into()));
+        assert_eq!(switcher.active_model().as_deref(), Some("model-alpha"));
+        assert_eq!(switcher.live_model_id().as_deref(), Some("ext-alpha"));
+        assert!(switcher.epoch() > epoch_beta);
+    }
+
+    #[tokio::test]
+    async fn shared_state_preserves_in_flight_leases_and_records_metrics() {
+        let metrics = Arc::new(Metrics::default());
+        let shared = SwitcherSharedState::new(Some(metrics.clone()));
+        let transport = Arc::new(MockTransport::new(Some("model-alpha"), Duration::ZERO));
+        let switcher_v1 =
+            Switcher::with_runtime(test_config(Span::secs(0)), transport.clone(), &shared, None);
+
+        let (_, lease_v1) = switcher_v1.acquire("coder", false).await.unwrap();
+        assert_eq!(switcher_v1.in_flight(), 1);
+
+        // Simulate reload building a new Switcher sharing the same SwitcherSharedState.
+        let switcher_v2 = Arc::new(Switcher::with_runtime(
+            test_config(Span::secs(0)),
+            transport.clone(),
+            &shared,
+            None,
+        ));
+        assert_eq!(
+            switcher_v2.in_flight(),
+            1,
+            "reloaded Switcher must see pre-reload in-flight leases"
+        );
+
+        let s2 = switcher_v2.clone();
+        let swap_task =
+            tokio::spawn(async move { s2.ensure_model("planner", false).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            transport.switch_calls.load(Ordering::SeqCst),
+            0,
+            "reloaded Switcher must not swap while pre-reload lease is alive"
+        );
+
+        drop(lease_v1);
+        let outcome = swap_task.await.unwrap();
+        assert_eq!(outcome.status, SwitchStatus::Switched);
+        assert_eq!(transport.switch_calls.load(Ordering::SeqCst), 1);
+
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(
+                "llama_gate_model_switches_total{model=\"model-beta\",outcome=\"switched\"} 1"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("llama_gate_model_switch_duration_seconds_count 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("llama_gate_model_switch_drain_seconds_count 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("llama_gate_switcher_in_flight_leases 0"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn http_transport_debug_redacts_secret_token() {
+        let mut cfg = test_config(Span::secs(0));
+        cfg.token = Some(crate::config::Secret::new("top-secret-bearer"));
+        let transport = HttpTransport::new(&cfg).unwrap();
+        let debug = format!("{transport:?}");
+        assert!(
+            !debug.contains("top-secret-bearer"),
+            "HttpTransport Debug leaked token: {debug}"
+        );
+        assert!(debug.contains("[REDACTED]"), "{debug}");
     }
 }

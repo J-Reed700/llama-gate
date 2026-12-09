@@ -113,7 +113,7 @@ impl Scheduler {
                     stray: backend.pool.stray,
                     capacity: backend.pool.capacity(),
                     swap: backend.swap,
-                    partial_reuse: self.config.eviction.partial && backend.partial,
+                    partial_reuse: backend.partial_enabled(self.config.eviction.partial),
                     slots,
                     snapshots: backend.snapshots.len(),
                     snapshot_bytes: backend.snapshots.bytes(),

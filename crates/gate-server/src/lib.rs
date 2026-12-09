@@ -33,12 +33,12 @@ mod models;
 mod snapshots;
 
 use crate::clients::{Identify, Names, Rules};
-use crate::config::{BackendConfig, Config, EvictionMode};
-use crate::engine::{BackendLink, Engine, Handle, Policies, Watcher};
+use crate::config::{BackendConfig, Config, EvictionMode, SwitcherConfig};
+use crate::engine::{BackendLink, Engine, Handle, Policies, ProbeRequest, Watcher, WatcherSync};
 use crate::http::AppState;
 use crate::models::Models;
 use crate::snapshots::SnapshotStore;
-use crate::switcher::Switcher;
+use crate::switcher::{BackendSync, HttpTransport, Switcher, SwitcherSharedState};
 use gate_core::{BackendId, EvictionOrder, QueueOrder};
 use gate_llama::{
     Capabilities, Dialects, Health, Measurer, MeasurerConfig, Server, Timeouts, TokenCache,
@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 /// The example configuration shipped with the gate, fully commented.
@@ -86,17 +86,19 @@ pub struct Gate {
     source: Option<PathBuf>,
 }
 
-struct WiredBackends {
-    links: Vec<(Arc<BackendLink>, BackendConfig, Option<SnapshotStore>)>,
-    watchers: Vec<WatcherSpec>,
-}
-
 struct WatcherSpec {
     backend: BackendId,
     server: Server,
     health: watch::Sender<Health>,
     measurer: watch::Sender<Measurer>,
     store: Option<SnapshotStore>,
+    probe_rx: mpsc::UnboundedReceiver<ProbeRequest>,
+}
+
+struct WiredBackends {
+    links: Vec<(Arc<BackendLink>, BackendConfig, Option<SnapshotStore>)>,
+    watchers: Vec<WatcherSpec>,
+    probe_senders: Vec<mpsc::UnboundedSender<ProbeRequest>>,
 }
 
 impl Gate {
@@ -157,22 +159,35 @@ impl Gate {
             .validate()
             .map_err(|error| invalid_input(error.to_string()))?;
         let config = Arc::new(config);
-        let switcher = config
-            .switcher
-            .clone()
-            .map(Switcher::new)
-            .transpose()
-            .map_err(|error| invalid_input(format!("switcher: {error}")))?
-            .map(Arc::new);
         let models = Arc::new(Models::default());
         let wired = build_backends(&config, &models)?;
         let backends: Vec<Arc<BackendLink>> =
             wired.links.iter().map(|(link, ..)| link.clone()).collect();
         let (engine, handle) = Engine::new(config.clone(), wired.links, models.clone(), policies);
+        let switcher_state = Arc::new(SwitcherSharedState::new(Some(handle.metrics.clone())));
+        let backend_sync: Arc<dyn BackendSync> = Arc::new(WatcherSync::new(wired.probe_senders));
+        let switcher = config
+            .switcher
+            .clone()
+            .map(|switcher_cfg| {
+                let transport = HttpTransport::new(&switcher_cfg)?;
+                Ok::<_, reqwest::Error>(Arc::new(Switcher::with_runtime(
+                    switcher_cfg,
+                    Arc::new(transport),
+                    &switcher_state,
+                    Some(backend_sync.clone()),
+                )))
+            })
+            .transpose()
+            .map_err(|error| invalid_input(format!("switcher: {error}")))?;
+        let (config_tx, config_rx) = watch::channel(config.clone());
         let engine = tokio::spawn(engine.run());
         let state = build_app_state(
             config.clone(),
+            config_tx,
             switcher,
+            switcher_state.clone(),
+            backend_sync,
             handle.clone(),
             backends,
             models,
@@ -180,7 +195,14 @@ impl Gate {
             identify,
             source,
         );
-        spawn_background_tasks(&config, &state, wired.watchers, &handle);
+        spawn_background_tasks(
+            &config,
+            &state,
+            wired.watchers,
+            &handle,
+            config_rx,
+            switcher_state,
+        );
 
         let address = listener.local_addr()?;
         info!(
@@ -205,6 +227,7 @@ fn build_backends(config: &Config, models: &Models) -> std::io::Result<WiredBack
     ));
     let mut links = Vec::new();
     let mut watchers = Vec::new();
+    let mut probe_senders = Vec::new();
     for (index, backend) in config.effective_backends().into_iter().enumerate() {
         let id = BackendId(index as u16);
         let mut server = Server::new(&backend.url, Timeouts::default())
@@ -245,25 +268,35 @@ fn build_backends(config: &Config, models: &Models) -> std::io::Result<WiredBack
             measurer,
         });
         let store = open_store(config, &backend);
+        let (probe_tx, probe_rx) = mpsc::unbounded_channel();
+        probe_senders.push(probe_tx);
         watchers.push(WatcherSpec {
             backend: id,
             server,
             health: health_sender,
             measurer: measurer_sender,
             store: store.clone(),
+            probe_rx,
         });
         links.push((link, backend, store));
     }
     if let Some(default) = &config.server.default_model {
         models.set_default(default);
     }
-    Ok(WiredBackends { links, watchers })
+    Ok(WiredBackends {
+        links,
+        watchers,
+        probe_senders,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_app_state(
     config: Arc<Config>,
+    config_tx: watch::Sender<Arc<Config>>,
     switcher: Option<Arc<Switcher>>,
+    switcher_state: Arc<SwitcherSharedState>,
+    backend_sync: Arc<dyn BackendSync>,
     handle: Handle,
     backends: Vec<Arc<BackendLink>>,
     models: Arc<Models>,
@@ -288,6 +321,9 @@ fn build_app_state(
             identify,
             switcher,
         })),
+        config_tx,
+        switcher_state,
+        backend_sync,
         handle,
         backends,
         models,
@@ -307,6 +343,8 @@ fn spawn_background_tasks(
     state: &Arc<AppState>,
     watchers: Vec<WatcherSpec>,
     handle: &Handle,
+    config_rx: watch::Receiver<Arc<Config>>,
+    switcher_state: Arc<SwitcherSharedState>,
 ) {
     for spec in watchers {
         let watcher = Watcher {
@@ -318,6 +356,9 @@ fn spawn_background_tasks(
             measurer: spec.measurer,
             incremental: config.admission.incremental,
             store: spec.store,
+            config: config_rx.clone(),
+            switcher_state: switcher_state.clone(),
+            probe_rx: spec.probe_rx,
         };
         tokio::spawn(watcher.run());
     }
@@ -413,7 +454,12 @@ async fn run_server(
 /// Takes ownership of a swapping backend's snapshot directory. Without one,
 /// the backend discards idle contexts instead of saving them.
 fn open_store(config: &Config, backend: &BackendConfig) -> Option<SnapshotStore> {
-    if config.eviction.mode != EvictionMode::Swap {
+    let any_swap = config.eviction.mode == EvictionMode::Swap
+        || config
+            .switcher
+            .as_ref()
+            .is_some_and(SwitcherConfig::any_model_swaps);
+    if !any_swap {
         return None;
     }
     let Some(directory) = backend.snapshots.as_deref() else {
@@ -423,7 +469,12 @@ fn open_store(config: &Config, backend: &BackendConfig) -> Option<SnapshotStore>
         );
         return None;
     };
-    match SnapshotStore::open(directory) {
+    let opened = if config.switcher.is_some() {
+        SnapshotStore::open_namespaced(directory)
+    } else {
+        SnapshotStore::open(directory)
+    };
+    match opened {
         Ok(store) => Some(store),
         Err(error) => {
             warn!(

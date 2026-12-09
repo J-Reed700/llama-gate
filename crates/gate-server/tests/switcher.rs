@@ -8,7 +8,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gate_server::config::{Config, EvictionMode, SwitcherConfig, SwitcherModel};
+use gate_server::config::{
+    Config, EvictionMode, LayoutKind, Mode, Secret, SwitcherConfig, SwitcherModel,
+};
 use gate_server::switcher::SWITCHER_TOKEN_HEADER;
 use gate_server::units::Span;
 use serde_json::{Value, json};
@@ -171,18 +173,23 @@ async fn start_gate(fake: &Fake, switcher: Option<SwitcherConfig>) -> RunningGat
 fn switcher_config(url: &str, token: &str, cooldown: Span) -> SwitcherConfig {
     SwitcherConfig {
         url: url.to_owned(),
-        token: token.to_owned(),
+        token: (!token.is_empty()).then(|| Secret::new(token)),
         token_env: String::new(),
         timeout: Span::secs(30),
+        status_timeout: Span::secs(5),
+        drain_timeout: None,
+        ready_timeout: Span::secs(5),
         cooldown,
         models: vec![
             SwitcherModel {
                 id: "model-alpha".into(),
                 aliases: vec!["coder".into(), "default".into()],
+                ..SwitcherModel::default()
             },
             SwitcherModel {
                 id: "model-beta".into(),
                 aliases: vec!["planner".into(), "architect".into()],
+                ..SwitcherModel::default()
             },
         ],
     }
@@ -454,4 +461,413 @@ async fn switch_waits_for_in_flight_sse_stream_to_complete_before_swapping_backe
     // Upstream received the first request as live-model-alpha and the second as live-model-beta.
     let seen = fake.state.seen_models.lock().unwrap().clone();
     assert_eq!(seen, vec!["live-model-alpha", "live-model-beta"]);
+}
+
+async fn start_gate_custom(
+    mut config: Config,
+    reload_source: Option<std::path::PathBuf>,
+) -> RunningGate {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    config.normalize();
+    let task = tokio::spawn(async move {
+        let mut gate = gate_server::Gate::new(config);
+        if let Some(path) = reload_source {
+            gate = gate.reload_from(path);
+        }
+        gate.serve(listener, async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    let client = reqwest::Client::new();
+    for _ in 0..200 {
+        if let Ok(response) = client.get(format!("{url}/gate/status")).send().await
+            && let Ok(status) = response.json::<Value>().await
+            && status["ready"] == true
+        {
+            return RunningGate {
+                url,
+                stop: Some(stop),
+                task,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the gate never became ready");
+}
+
+#[tokio::test]
+async fn swap_barrier_applies_per_model_overrides_even_with_long_health_interval() {
+    let fake = Fake::start_as("model-alpha", 4096, 2, None, Duration::from_millis(5)).await;
+    let mock = MockSwitcher::start("model-alpha", None, Duration::ZERO).await;
+
+    let mut config = Config::from_toml("").unwrap();
+    config.server.upstream = fake.url.clone();
+    // Very long health interval proves the explicit Watcher probe + Engine
+    // generation barrier works without waiting on periodic health polling.
+    config.server.health_interval = Span::secs(30);
+    config.server.upstream_wait = Span::secs(5);
+    config.kv.layout = LayoutKind::Split;
+    config.kv.capacity = 262_144;
+    config.kv.margin = 0;
+    config.queue.tick = Span(Duration::from_millis(20));
+    config.admission.min_generation = 1;
+    config.eviction.mode = EvictionMode::Discard;
+    config.switcher = Some(SwitcherConfig {
+        url: mock.url.clone(),
+        token: None,
+        token_env: String::new(),
+        timeout: Span::secs(30),
+        status_timeout: Span::secs(5),
+        drain_timeout: None,
+        ready_timeout: Span::secs(5),
+        cooldown: Span::secs(0),
+        models: vec![
+            SwitcherModel {
+                id: "model-alpha".into(),
+                aliases: vec!["coder".into()],
+                layout: Some(LayoutKind::Split),
+                capacity: Some(16_384),
+                margin: Some(0),
+                eviction_mode: Some(EvictionMode::Discard),
+                partial_reuse: Some(true),
+                bytes_per_token: Some(3.0),
+            },
+            SwitcherModel {
+                id: "model-beta".into(),
+                aliases: vec!["planner".into()],
+                layout: Some(LayoutKind::Unified),
+                capacity: Some(0), // discover from backend (4096), overriding global 262144!
+                margin: Some(256),
+                eviction_mode: Some(EvictionMode::Discard),
+                partial_reuse: Some(false),
+                bytes_per_token: Some(2.0),
+            },
+        ],
+    });
+
+    let gate = start_gate_custom(config, None).await;
+    let client = reqwest::Client::new();
+
+    // Switch to model-beta via POST /gate/switch; the barrier applies overrides
+    // before the response returns.
+    let resp = client
+        .post(format!("{}/gate/switch", gate.url))
+        .json(&json!({ "model": "planner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Inspect /gate/status immediately: unified layout with capacity 4096 - 256 = 3840
+    // and partial_reuse = false MUST already be active!
+    let status: Value = client
+        .get(format!("{}/gate/status", gate.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let backend = &status["backends"][0];
+    assert_eq!(
+        backend["capacity"], 3840,
+        "expected discovered 4096 - 256 margin, got {backend}"
+    );
+    assert_eq!(
+        backend["partial_reuse"], false,
+        "expected per-model partial_reuse=false, got {backend}"
+    );
+    assert_eq!(status["switcher"]["active_model"], "model-beta");
+}
+
+#[tokio::test]
+async fn reload_preserves_in_flight_model_leases_and_does_not_kill_active_stream() {
+    let fake = Fake::start_as("model-alpha", 4096, 2, None, Duration::from_millis(35)).await;
+    let mock = MockSwitcher::start("model-alpha", None, Duration::from_millis(20)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("gate.toml");
+
+    let make_toml = |cooldown: &str| {
+        format!(
+            r#"
+[server]
+upstream = "{upstream}"
+health_interval = "50ms"
+upstream_wait = "5s"
+
+[kv]
+margin = 0
+
+[queue]
+tick = "20ms"
+
+[admission]
+min_generation = 1
+
+[eviction]
+mode = "discard"
+
+[switcher]
+url = "{switcher_url}"
+timeout = "30s"
+cooldown = "{cooldown}"
+models = [
+  {{ id = "model-alpha", aliases = ["coder"] }},
+  {{ id = "model-beta", aliases = ["planner"] }},
+]
+"#,
+            upstream = fake.url,
+            switcher_url = mock.url,
+            cooldown = cooldown,
+        )
+    };
+    std::fs::write(&cfg_path, make_toml("0s")).unwrap();
+    let config = Config::from_toml(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let gate = start_gate_custom(config, Some(cfg_path.clone())).await;
+    let client = reqwest::Client::new();
+
+    // Start an active SSE stream on model-alpha.
+    let mut stream_resp = client
+        .post(format!("{}/v1/chat/completions", gate.url))
+        .json(&json!({
+            "model": "coder",
+            "messages": [{"role": "user", "content": "stream while reloading"}],
+            "max_tokens": 8,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let first = stream_resp.chunk().await.unwrap().expect("first chunk");
+    assert!(!first.is_empty());
+
+    // Change [switcher] in the config file and trigger POST /gate/reload!
+    std::fs::write(&cfg_path, make_toml("1s")).unwrap();
+    let reload = client
+        .post(format!("{}/gate/reload", gate.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload.status(), StatusCode::OK);
+
+    // Concurrently request a forced switch to model-beta on the reloaded Switcher.
+    let c2 = client.clone();
+    let switch_url = format!("{}/gate/switch", gate.url);
+    let swap_task = tokio::spawn(async move {
+        c2.post(&switch_url)
+            .json(&json!({ "model": "planner" }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        mock.state.switch_calls.load(Ordering::SeqCst),
+        0,
+        "reloaded Switcher must NOT reset in_flight=0 and tear down pre-reload stream!"
+    );
+
+    // Finish reading the pre-reload stream cleanly.
+    let mut body = String::from_utf8_lossy(&first).into_owned();
+    while let Some(chunk) = stream_resp.chunk().await.unwrap() {
+        body.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(body.contains("[DONE]"), "{body}");
+
+    // Now the switch completes cleanly.
+    let swap_resp = swap_task.await.unwrap();
+    assert_eq!(swap_resp.status(), StatusCode::OK);
+    assert_eq!(mock.state.switch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn observe_mode_holds_model_lease_until_stream_finishes() {
+    let fake = Fake::start_as("model-alpha", 4096, 2, None, Duration::from_millis(35)).await;
+    let mock = MockSwitcher::start("model-alpha", None, Duration::from_millis(20)).await;
+
+    let mut config = Config::from_toml("").unwrap();
+    config.server.upstream = fake.url.clone();
+    config.server.mode = Mode::Observe;
+    config.server.health_interval = Span(Duration::from_millis(50));
+    config.kv.margin = 0;
+    config.queue.tick = Span(Duration::from_millis(20));
+    config.admission.min_generation = 1;
+    config.eviction.mode = EvictionMode::Discard;
+    config.switcher = Some(switcher_config(&mock.url, "", Span::secs(0)));
+
+    let gate = start_gate_custom(config, None).await;
+    let client = reqwest::Client::new();
+
+    let mut stream_resp = client
+        .post(format!("{}/v1/chat/completions", gate.url))
+        .json(&json!({
+            "model": "coder",
+            "messages": [{"role": "user", "content": "observe mode stream"}],
+            "max_tokens": 8,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let first = stream_resp.chunk().await.unwrap().expect("first chunk");
+    assert!(!first.is_empty());
+
+    let c2 = client.clone();
+    let switch_url = format!("{}/gate/switch", gate.url);
+    let swap_task = tokio::spawn(async move {
+        c2.post(&switch_url)
+            .json(&json!({ "model": "planner" }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        mock.state.switch_calls.load(Ordering::SeqCst),
+        0,
+        "Mode::Observe must keep ModelLease alive until the response stream ends!"
+    );
+
+    let mut body = String::from_utf8_lossy(&first).into_owned();
+    while let Some(chunk) = stream_resp.chunk().await.unwrap() {
+        body.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(body.contains("[DONE]"), "{body}");
+
+    let swap_resp = swap_task.await.unwrap();
+    assert_eq!(swap_resp.status(), StatusCode::OK);
+    assert_eq!(mock.state.switch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn client_disconnect_during_prefill_releases_model_lease_promptly() {
+    let fake = Fake::start_as("model-alpha", 4096, 2, None, Duration::from_millis(5)).await;
+    fake.set_prefill(Duration::from_secs(5));
+    let mock = MockSwitcher::start("model-alpha", None, Duration::ZERO).await;
+    let gate = start_gate(&fake, Some(switcher_config(&mock.url, "", Span::secs(0)))).await;
+    let client = reqwest::Client::new();
+
+    // Start a streaming request whose backend will spend 5s in prefill.
+    let stream_resp = client
+        .post(format!("{}/v1/chat/completions", gate.url))
+        .json(&json!({
+            "model": "coder",
+            "messages": [{"role": "user", "content": "long prefill"}],
+            "max_tokens": 4,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+
+    // Wait briefly so the pump task is waiting on prefill, then disconnect the client!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(stream_resp);
+
+    // A switch to model-beta must complete promptly (< 2s), NOT wait 5s for prefill!
+    let started = std::time::Instant::now();
+    let swap = client
+        .post(format!("{}/gate/switch", gate.url))
+        .json(&json!({ "model": "planner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(swap.status(), StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "switch stalled {:?} after client disconnect during prefill",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn report_model_logs_switched_model_untagged_rewrites_and_metrics_exported() {
+    let fake = Fake::start_as("model-alpha", 4096, 2, None, Duration::from_millis(5)).await;
+    let mock = MockSwitcher::start("model-alpha", None, Duration::ZERO).await;
+    let gate = start_gate(&fake, Some(switcher_config(&mock.url, "", Span::secs(0)))).await;
+    let client = reqwest::Client::new();
+
+    // Switch to model-beta via a named request.
+    let first = client
+        .post(format!("{}/v1/chat/completions", gate.url))
+        .json(&json!({
+            "model": "planner",
+            "messages": [{"role": "user", "content": "hello beta"}],
+            "max_tokens": 4,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // Send an untagged request (omitting "model") -> lease_current() must still
+    // rewrite "model" to the live ID ("live-model-beta")!
+    let untagged = client
+        .post(format!("{}/v1/chat/completions", gate.url))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "untagged request"}],
+            "max_tokens": 4,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(untagged.status(), StatusCode::OK);
+
+    let seen = fake.state.seen_models.lock().unwrap().clone();
+    assert_eq!(seen, vec!["live-model-beta", "live-model-beta"]);
+
+    // Wait briefly for engine status publish and check Report.model is "model-beta", not "default".
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let status: Value = client
+        .get(format!("{}/gate/status", gate.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recent = status["recent"].as_array().unwrap();
+    assert!(
+        recent.iter().any(|r| r["model"] == "model-beta"),
+        "expected Report.model == \"model-beta\", got {recent:?}"
+    );
+    assert!(
+        recent.iter().all(|r| r["model"] != "default"),
+        "Report.model must not log \"default\" when switcher resolved a model: {recent:?}"
+    );
+
+    // Verify Prometheus metrics include switcher counters, histograms, and in-flight gauge.
+    let metrics = client
+        .get(format!("{}/gate/metrics", gate.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains(
+            "llama_gate_model_switches_total{model=\"model-beta\",outcome=\"switched\"} 1"
+        ),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("llama_gate_model_switch_duration_seconds_count 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("llama_gate_switcher_in_flight_leases 0"),
+        "{metrics}"
+    );
 }

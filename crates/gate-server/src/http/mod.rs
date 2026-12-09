@@ -12,14 +12,16 @@ use crate::config::{Config, Mode};
 use crate::control::Control;
 use crate::engine::{Arrival, BackendLink, Grant, Handle, Report};
 use crate::models::Models;
-use crate::switcher::{ModelLease, SwitchError, Switcher};
+use crate::switcher::{
+    BackendSync, HttpTransport, ModelLease, SwitchError, Switcher, SwitcherSharedState,
+};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use gate_core::{Demand, ModelId, Rejection, SlotId, TicketId, Tokens};
 use gate_llama::stream::{Kind, Reader, WholeReader};
@@ -33,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 mod admin;
@@ -51,6 +53,12 @@ pub struct AppState {
     /// The configuration and the identification built from it, replaced
     /// together on reload so a request never sees one without the other.
     pub live: RwLock<Arc<Live>>,
+    /// Broadcasts reloaded configurations to backend watchers.
+    pub config_tx: watch::Sender<Arc<Config>>,
+    /// Shared switcher lease tracker & mutex preserved across reloads.
+    pub switcher_state: Arc<SwitcherSharedState>,
+    /// Coordinates watcher probes + engine barrier after swaps.
+    pub backend_sync: Arc<dyn BackendSync>,
     pub handle: Handle,
     pub backends: Vec<Arc<BackendLink>>,
     pub models: Arc<Models>,
@@ -269,7 +277,53 @@ async fn proxy(
         .or_else(|| query_value(&parts.uri, "model"));
     let model = state.models.resolve(requested_model.as_deref());
     let (Some(dialect), true) = (dialect, body.is_object()) else {
-        // Not scheduled: pass through to a server of the requested model.
+        // Not scheduled (e.g. `/tokenize`, `Mode::Bypass`, etc.): still acquire
+        // a switcher lease so backend swaps wait for pass-through requests and
+        // streams to finish before tearing down the engine.
+        let (passthrough_lease, forward_bytes) = match &live.switcher {
+            Some(switcher) => {
+                if mode == Mode::Bypass
+                    && body.is_object()
+                    && let Some(requested) = requested_model.as_deref()
+                    && switcher.resolve(requested).is_some()
+                {
+                    match switcher.acquire(requested, false).await {
+                        Ok((outcome, lease)) => {
+                            let rewritten = rewrite_request_model(
+                                &state,
+                                model,
+                                switcher,
+                                &mut body,
+                                outcome.live_id,
+                            )
+                            .await;
+                            let out = if rewritten {
+                                Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+                            } else {
+                                bytes
+                            };
+                            (Some(lease), out)
+                        }
+                        Err(problem) => {
+                            return with_request_id(switch_error_response(problem), &request_id);
+                        }
+                    }
+                } else {
+                    let lease = switcher.lease_current().await;
+                    let out = if mode == Mode::Bypass
+                        && body.is_object()
+                        && should_rewrite_untagged(&state, requested_model.as_deref())
+                        && rewrite_request_model(&state, model, switcher, &mut body, None).await
+                    {
+                        Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+                    } else {
+                        bytes
+                    };
+                    (Some(lease), out)
+                }
+            }
+            None => (None, bytes),
+        };
         let Some(link) = state.backend_for(model) else {
             return with_request_id(
                 error(StatusCode::BAD_GATEWAY, "server_error", "no backend".into()),
@@ -284,10 +338,11 @@ async fn proxy(
                 uri: &parts.uri,
                 headers: &parts.headers,
                 peer,
-                body: bytes,
+                body: forward_bytes,
                 owns_key,
                 request_id: &request_id,
             },
+            passthrough_lease,
         )
         .await;
     };
@@ -306,16 +361,14 @@ async fn proxy(
             Some(requested) if switcher.resolve(requested).is_some() => {
                 match switcher.acquire(requested, false).await {
                     Ok((outcome, lease)) => {
-                        if outcome.switched() {
-                            wait_for_backend_ready(&state, Some(model), SWITCH_READY_TIMEOUT).await;
-                        }
-                        if let Some(live_id) =
-                            resolve_live_model_id(&state, Some(model), switcher, outcome.live_id)
-                                .await
-                            && let Some(object) = body.as_object_mut()
-                        {
-                            object.insert("model".into(), Value::String(live_id));
-                        }
+                        let _ = rewrite_request_model(
+                            &state,
+                            Some(model),
+                            switcher,
+                            &mut body,
+                            outcome.live_id,
+                        )
+                        .await;
                         Some(lease)
                     }
                     Err(problem) => {
@@ -323,7 +376,14 @@ async fn proxy(
                     }
                 }
             }
-            _ => Some(switcher.lease_current().await),
+            _ => {
+                let lease = switcher.lease_current().await;
+                if should_rewrite_untagged(&state, requested_model.as_deref()) {
+                    let _ =
+                        rewrite_request_model(&state, Some(model), switcher, &mut body, None).await;
+                }
+                Some(lease)
+            }
         },
         None => None,
     };
@@ -429,27 +489,28 @@ fn is_slot_action(method: &Method, path: &str) -> bool {
     *method == Method::POST && path.starts_with("/slots/")
 }
 
-/// How long to wait after an actual model switch for the backend to report ready.
-pub(super) const SWITCH_READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Request timeout for querying `/v1/models` on the backend while holding a
+/// [`ModelLease`], so a wedged backend never stalls model switches indefinitely.
+const LIVE_MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) async fn wait_for_backend_ready(
+fn should_rewrite_untagged(state: &AppState, requested_model: Option<&str>) -> bool {
+    requested_model.is_none_or(|model| model.trim().is_empty()) || state.backends.len() == 1
+}
+
+async fn rewrite_request_model(
     state: &AppState,
     model: Option<ModelId>,
-    timeout: Duration,
-) {
-    let Some(link) = state.backend_for(model) else {
-        return;
-    };
-    let mut health = link.health.clone();
-    let _ = tokio::time::timeout(timeout, async {
-        if *health.borrow() != Health::Ready {
-            let _ = health.wait_for(|state| *state == Health::Ready).await;
-        }
-        while link.server.health().await != Health::Ready {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
+    switcher: &Switcher,
+    body: &mut Value,
+    outcome_live_id: Option<String>,
+) -> bool {
+    if let Some(live_id) = resolve_live_model_id(state, model, switcher, outcome_live_id).await
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("model".into(), Value::String(live_id));
+        return true;
+    }
+    false
 }
 
 async fn resolve_live_model_id(
@@ -464,9 +525,14 @@ async fn resolve_live_model_id(
     if let Some(id) = switcher.live_model_id() {
         return Some(id);
     }
+    let epoch = switcher.epoch();
     let link = state.backend_for(model)?;
     let url = format!("{}/v1/models", link.server.base());
-    let mut request = link.server.http().get(&url);
+    let mut request = link
+        .server
+        .http()
+        .get(&url)
+        .timeout(LIVE_MODEL_PROBE_TIMEOUT);
     if let Some(key) = &link.api_key {
         request = request.bearer_auth(key);
     }
@@ -474,7 +540,10 @@ async fn resolve_live_model_id(
     if !response.status().is_success() {
         return None;
     }
-    let payload: Value = response.json().await.ok()?;
+    let payload: Value = tokio::time::timeout(LIVE_MODEL_PROBE_TIMEOUT, response.json())
+        .await
+        .ok()?
+        .ok()?;
     let id = payload
         .get("data")
         .and_then(Value::as_array)?
@@ -485,7 +554,7 @@ async fn resolve_live_model_id(
     if id.is_empty() {
         return None;
     }
-    switcher.set_live_model_id(id.clone());
+    let _ = switcher.set_live_model_id_for_epoch(epoch, id.clone());
     Some(id)
 }
 

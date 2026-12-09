@@ -82,6 +82,11 @@ const CATALOG: &[(&str, &str, &str)] = &[
         "Times a server restarted or changed shape.",
     ),
     (
+        "llama_gate_model_switches_total",
+        "counter",
+        "Model switches attempted, by target model and outcome.",
+    ),
+    (
         "llama_gate_requests_waiting",
         "gauge",
         "Requests waiting for a slot.",
@@ -90,6 +95,11 @@ const CATALOG: &[(&str, &str, &str)] = &[
         "llama_gate_requests_running",
         "gauge",
         "Requests running on a server.",
+    ),
+    (
+        "llama_gate_switcher_in_flight_leases",
+        "gauge",
+        "Active requests currently holding a model switcher lease.",
     ),
     (
         "llama_gate_kv_capacity_tokens",
@@ -153,6 +163,14 @@ const HISTOGRAMS: &[(&str, &str)] = &[
         "llama_gate_request_decode_time_seconds",
         "Time spent decoding from the first output to completion.",
     ),
+    (
+        "llama_gate_model_switch_duration_seconds",
+        "Time spent performing a model switch including backend readiness sync.",
+    ),
+    (
+        "llama_gate_model_switch_drain_seconds",
+        "Time spent waiting for in-flight leases to drain before a model switch.",
+    ),
 ];
 
 #[derive(Debug, Default)]
@@ -210,6 +228,8 @@ pub enum Timing {
     TimePerOutputToken = 4,
     PrefillTime = 5,
     DecodeTime = 6,
+    ModelSwitch = 7,
+    ModelSwitchDrain = 8,
 }
 
 impl Metrics {

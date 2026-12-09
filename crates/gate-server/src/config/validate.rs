@@ -245,8 +245,30 @@ impl Config {
         if !(switcher.url.starts_with("http://") || switcher.url.starts_with("https://")) {
             problems.push("switcher.url must be an http:// or https:// URL".into());
         }
+        if switcher
+            .token
+            .as_ref()
+            .is_some_and(|token| token.reveal().is_none())
+        {
+            problems.push(
+                "switcher.token is sent to the switcher, so give the token itself or env:VAR, not a digest"
+                    .into(),
+            );
+        }
         if switcher.timeout.0.is_zero() {
             problems.push("switcher.timeout must be greater than 0".into());
+        }
+        if switcher.status_timeout.0.is_zero() {
+            problems.push("switcher.status_timeout must be greater than 0".into());
+        }
+        if switcher
+            .drain_timeout
+            .is_some_and(|timeout| timeout.0.is_zero())
+        {
+            problems.push("switcher.drain_timeout must be greater than 0".into());
+        }
+        if switcher.ready_timeout.0.is_zero() {
+            problems.push("switcher.ready_timeout must be greater than 0".into());
         }
         let mut seen = BTreeSet::new();
         for model in &switcher.models {
@@ -268,6 +290,25 @@ impl Config {
                     problems.push(format!(
                         "switcher alias {:?} on model {:?} collides with another model or alias",
                         alias, model.id
+                    ));
+                }
+            }
+            if let Some(bpt) = model.bytes_per_token
+                && (!bpt.is_finite() || bpt <= 0.0)
+            {
+                problems.push(format!(
+                    "switcher model {:?}: bytes_per_token must be positive",
+                    model.id
+                ));
+            }
+            if let Some(capacity) = model.capacity
+                && capacity > 0
+            {
+                let margin = model.margin.unwrap_or(self.kv.margin);
+                if margin >= capacity {
+                    problems.push(format!(
+                        "switcher model {:?}: margin must be smaller than capacity",
+                        model.id
                     ));
                 }
             }
