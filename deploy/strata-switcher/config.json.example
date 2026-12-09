@@ -2,18 +2,30 @@
   "listen": "127.0.0.1",
   "port": 8089,
   "token": "replace-with-random-shared-secret",
+  "endpoint_url": "http://127.0.0.1:8080",
   "strata_bin": "strata",
-  "strata_url": "http://127.0.0.1:8080",
+  "llama_server_bin": "llama-server",
+  "docker_bin": "docker",
+  "stop_timeout_s": 30,
+  "start_timeout_s": 150,
   "models": [
     {
       "id": "primary-model",
+      "engine": "strata",
       "profile": "primary-profile",
       "aliases": ["default", "coder"]
     },
     {
       "id": "secondary-model",
-      "profile": "secondary-profile",
+      "engine": "llama-server",
+      "args": ["-m", "/models/secondary.gguf", "--host", "127.0.0.1", "--port", "8080", "-ngl", "99"],
       "aliases": ["planner"]
+    },
+    {
+      "id": "container-model",
+      "engine": "docker",
+      "container": "llama-server-alt",
+      "aliases": ["alt"]
     }
   ]
 }

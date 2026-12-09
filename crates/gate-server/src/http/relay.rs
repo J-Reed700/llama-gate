@@ -63,8 +63,31 @@ pub(super) fn upstream_request(state: &AppState, forward: Forward<'_>) -> reqwes
     )
 }
 
-/// Forwards a request the gate does not schedule and streams the answer.
-pub(super) async fn relay(state: &AppState, forward: Forward<'_>) -> Response {
+/// A relayed response stream that holds an optional [`ModelLease`] until the
+/// stream finishes or the client disconnects.
+struct LeasedRelayStream<S> {
+    inner: S,
+    _lease: Option<ModelLease>,
+}
+
+impl<S> Stream for LeasedRelayStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    type Item = Result<Bytes, reqwest::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.poll_next_unpin(context)
+    }
+}
+
+/// Forwards a request the gate does not schedule and streams the answer,
+/// keeping `lease` alive until the response stream ends.
+pub(super) async fn relay(
+    state: &AppState,
+    forward: Forward<'_>,
+    lease: Option<ModelLease>,
+) -> Response {
     let request_id = forward.request_id;
     let request = upstream_request(state, forward);
     let response = match request.send().await {
@@ -90,8 +113,12 @@ pub(super) async fn relay(state: &AppState, forward: Forward<'_>) -> Response {
     if let Ok(value) = HeaderValue::from_str(request_id) {
         builder = builder.header(REQUEST_ID_HEADER, value);
     }
+    let stream = LeasedRelayStream {
+        inner: response.bytes_stream(),
+        _lease: lease,
+    };
     builder
-        .body(Body::from_stream(response.bytes_stream()))
+        .body(Body::from_stream(stream))
         .unwrap_or_else(|_| with_request_id(StatusCode::BAD_GATEWAY.into_response(), request_id))
 }
 

@@ -144,28 +144,29 @@ impl Engine {
     }
 
     fn exec_evict(&self, slot: SlotId, save: Option<SnapshotId>, op: gate_core::OpId) {
-        let Some((server, store, sender, clock)) = self.tools(slot.backend) else {
+        let Some(tools) = self.tools(slot.backend) else {
             return;
         };
         let backend = self.name(slot.backend);
         let isolated_slots = self.has_isolated_slots(slot.backend);
         tokio::spawn(async move {
             let (outcome, detail) = evict(
-                &server,
-                &store,
-                &sender,
+                &tools.server,
+                &tools.store,
+                tools.namespace.as_deref(),
+                &tools.sender,
                 &backend,
                 slot,
                 save,
                 isolated_slots,
             )
             .await;
-            let _ = sender.send(Message::Outcome {
+            let _ = tools.sender.send(Message::Outcome {
                 event: Event::Evicted {
                     slot,
                     op,
                     outcome,
-                    now: clock.now(),
+                    now: tools.clock.now(),
                 },
                 detail: Some(detail),
             });
@@ -173,20 +174,22 @@ impl Engine {
     }
 
     fn exec_save(&self, slot: SlotId, snapshot: SnapshotId, op: gate_core::OpId) {
-        let Some((server, store, sender, clock)) = self.tools(slot.backend) else {
+        let Some(tools) = self.tools(slot.backend) else {
             return;
         };
         let backend = self.name(slot.backend);
+        let filename =
+            snapshot_filename(tools.store.as_ref(), tools.namespace.as_deref(), snapshot);
         tokio::spawn(async move {
             let started = Instant::now();
-            let outcome = match server
-                .save(slot.index, &SnapshotStore::filename(snapshot))
-                .await
-            {
+            let outcome = match tools.server.save(slot.index, &filename).await {
                 Ok(report) if report.tokens == Some(0) => {
-                    let _ = sender.send(Message::ClearedBehind(slot.backend));
-                    if let Some(store) = store {
-                        tokio::task::spawn_blocking(move || store.delete(snapshot));
+                    let _ = tools.sender.send(Message::ClearedBehind(slot.backend));
+                    if let Some(store) = tools.store {
+                        let ns = tools.namespace;
+                        tokio::task::spawn_blocking(move || {
+                            store.delete_in(ns.as_deref(), snapshot)
+                        });
                     }
                     SaveOutcome::Failed
                 }
@@ -195,7 +198,9 @@ impl Engine {
                     tokens: report.tokens.unwrap_or(0),
                 },
                 Err(ServerError::Unsupported(reason)) => {
-                    let _ = sender.send(Message::SwapUnsupported(slot.backend, reason));
+                    let _ = tools
+                        .sender
+                        .send(Message::SwapUnsupported(slot.backend, reason));
                     SaveOutcome::Failed
                 }
                 Err(error) => {
@@ -221,12 +226,12 @@ impl Engine {
                     json!({"type": "save", "backend": backend, "slot": slot.index, "outcome": "failed", "ms": millis})
                 }
             };
-            let _ = sender.send(Message::Outcome {
+            let _ = tools.sender.send(Message::Outcome {
                 event: Event::Saved {
                     slot,
                     op,
                     outcome,
-                    now: clock.now(),
+                    now: tools.clock.now(),
                 },
                 detail: Some(detail),
             });
@@ -234,15 +239,15 @@ impl Engine {
     }
 
     fn exec_restore(&self, slot: SlotId, snapshot: SnapshotId, op: gate_core::OpId) {
-        let Some((server, _, sender, clock)) = self.tools(slot.backend) else {
+        let Some(tools) = self.tools(slot.backend) else {
             return;
         };
         let backend = self.name(slot.backend);
+        let filename =
+            snapshot_filename(tools.store.as_ref(), tools.namespace.as_deref(), snapshot);
         tokio::spawn(async move {
             let started = Instant::now();
-            let result = server
-                .restore(slot.index, &SnapshotStore::filename(snapshot))
-                .await;
+            let result = tools.server.restore(slot.index, &filename).await;
             let millis = started.elapsed().as_millis() as u64;
             let (outcome, detail) = match result {
                 Ok(report) if report.tokens == Some(0) => {
@@ -280,12 +285,12 @@ impl Engine {
                     )
                 }
             };
-            let _ = sender.send(Message::Outcome {
+            let _ = tools.sender.send(Message::Outcome {
                 event: Event::Restored {
                     slot,
                     op,
                     outcome,
-                    now: clock.now(),
+                    now: tools.clock.now(),
                 },
                 detail: Some(detail),
             });
@@ -330,27 +335,28 @@ impl Engine {
                 self.waiting.insert(ticket, runner.waiter(reply));
             }
         }
-        let (server, store, sender, clock) = self.tools(slot.backend)?;
+        let tools = self.tools(slot.backend)?;
         let isolated_slots = self.has_isolated_slots(slot.backend);
         tokio::spawn(async move {
             // The handler drops its connection; the server then stops the
             // request and runs the save, which it defers until it has.
             let (outcome, detail) = evict(
-                &server,
-                &store,
-                &sender,
+                &tools.server,
+                &tools.store,
+                tools.namespace.as_deref(),
+                &tools.sender,
                 &backend,
                 slot,
                 save,
                 isolated_slots,
             )
             .await;
-            let _ = sender.send(Message::Outcome {
+            let _ = tools.sender.send(Message::Outcome {
                 event: Event::Preempted {
                     slot,
                     op,
                     outcome: PreemptOutcome::Stopped(outcome),
-                    now: clock.now(),
+                    now: tools.clock.now(),
                 },
                 detail: Some(detail),
             });
@@ -359,12 +365,11 @@ impl Engine {
     }
 
     fn exec_forget(&self, backend: BackendId, snapshot: SnapshotId) {
-        if let Some(store) = self
-            .backends
-            .get(usize::from(backend.0))
-            .and_then(|state| state.store.clone())
+        if let Some(state) = self.backends.get(usize::from(backend.0))
+            && let Some(store) = state.store.clone()
         {
-            tokio::task::spawn_blocking(move || store.delete(snapshot));
+            let namespace = state.namespace.clone();
+            tokio::task::spawn_blocking(move || store.delete_in(namespace.as_deref(), snapshot));
         }
     }
 
@@ -412,35 +417,48 @@ impl Engine {
         self.backends
             .get(usize::from(backend.0))
             .is_some_and(|state| {
-                let kind = state.config.layout.unwrap_or(self.config.kv.layout);
-                matches!(kind, LayoutKind::Split)
+                matches!(state.active_layout, LayoutKind::Split)
                     || state.info.as_ref().is_some_and(|info| info.slots <= 1)
             })
     }
 
-    fn tools(
-        &self,
-        backend: BackendId,
-    ) -> Option<(
-        Server,
-        Option<SnapshotStore>,
-        mpsc::UnboundedSender<Message>,
-        Clock,
-    )> {
+    fn tools(&self, backend: BackendId) -> Option<BackendTools> {
         let state = self.backends.get(usize::from(backend.0))?;
-        Some((
-            state.link.server.clone(),
-            state.store.clone(),
-            self.sender.clone(),
-            self.clock,
-        ))
+        Some(BackendTools {
+            server: state.link.server.clone(),
+            store: state.store.clone(),
+            namespace: state.namespace.clone(),
+            sender: self.sender.clone(),
+            clock: self.clock,
+        })
+    }
+}
+
+struct BackendTools {
+    server: Server,
+    store: Option<SnapshotStore>,
+    namespace: Option<String>,
+    sender: mpsc::UnboundedSender<Message>,
+    clock: Clock,
+}
+
+fn snapshot_filename(
+    store: Option<&SnapshotStore>,
+    namespace: Option<&str>,
+    snapshot: SnapshotId,
+) -> String {
+    match store {
+        Some(store) => store.filename_for(namespace, snapshot),
+        None => SnapshotStore::filename(snapshot),
     }
 }
 
 /// Saves (when asked) and erases a slot, for an eviction or a pause.
+#[allow(clippy::too_many_arguments)]
 async fn evict(
     server: &Server,
     store: &Option<SnapshotStore>,
+    namespace: Option<&str>,
     sender: &mpsc::UnboundedSender<Message>,
     backend: &str,
     slot: SlotId,
@@ -450,14 +468,13 @@ async fn evict(
     let started = Instant::now();
     let mut saved = None;
     if let Some(snapshot) = save {
-        match server
-            .save(slot.index, &SnapshotStore::filename(snapshot))
-            .await
-        {
+        let filename = snapshot_filename(store.as_ref(), namespace, snapshot);
+        match server.save(slot.index, &filename).await {
             Ok(report) if report.tokens == Some(0) => {
                 let _ = sender.send(Message::ClearedBehind(slot.backend));
                 if let Some(store) = store.clone() {
-                    tokio::task::spawn_blocking(move || store.delete(snapshot));
+                    let ns = namespace.map(str::to_owned);
+                    tokio::task::spawn_blocking(move || store.delete_in(ns.as_deref(), snapshot));
                 }
             }
             Ok(report) => saved = Some((snapshot, report)),
@@ -514,7 +531,8 @@ async fn evict(
             if let Some((snapshot, _)) = saved
                 && let Some(store) = store.clone()
             {
-                tokio::task::spawn_blocking(move || store.delete(snapshot));
+                let ns = namespace.map(str::to_owned);
+                tokio::task::spawn_blocking(move || store.delete_in(ns.as_deref(), snapshot));
             }
             (
                 EvictOutcome::Failed,

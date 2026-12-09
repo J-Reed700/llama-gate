@@ -275,7 +275,7 @@ impl Scheduler {
             }
             let generation = demand.generation.min(limit - min_prompt);
             // The best snapshot does not depend on the slot.
-            let partial = self.config.eviction.partial && backend.partial;
+            let partial = backend.partial_enabled(self.config.eviction.partial);
             let snapshot = backend
                 .swap
                 .then(|| backend.snapshots.best_for(&demand.prefix, partial))
@@ -329,7 +329,7 @@ impl Scheduler {
         } = site;
         let policy = &self.config.eviction;
         let need = kv_need(demand, backend.overrun, limit);
-        let partial = policy.partial && backend.partial;
+        let partial = backend.partial_enabled(policy.partial);
         // Where the server picks the slot itself, only an otherwise empty
         // unified pool can hold the request wherever it lands.
         let exclusive = demand.exclusive
