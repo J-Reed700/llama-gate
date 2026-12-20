@@ -2,7 +2,7 @@
 //! existing dashboards translate directly.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Latency buckets in seconds, from interactive to batch scale.
 const BUCKETS: [f64; 16] = [
@@ -195,12 +195,15 @@ struct HistogramData {
     sum_micros: u64,
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Histogram {
     fn observe(&self, seconds: f64) {
-        let mut data = self
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut data = lock_unpoisoned(&self.data);
         for (bucket, count) in BUCKETS.iter().zip(&mut data.counts) {
             if seconds <= *bucket {
                 *count += 1;
@@ -211,10 +214,7 @@ impl Histogram {
     }
 
     fn read(&self) -> HistogramData {
-        *self
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *lock_unpoisoned(&self.data)
     }
 }
 
@@ -234,18 +234,12 @@ pub enum Timing {
 
 impl Metrics {
     pub fn count(&self, name: &'static str, labels: impl Into<String>, by: u64) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = lock_unpoisoned(&self.counters);
         *counters.entry((name, labels.into())).or_default() += by;
     }
 
     pub fn set(&self, name: &'static str, labels: impl Into<String>, value: f64) {
-        let mut gauges = self
-            .gauges
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut gauges = lock_unpoisoned(&self.gauges);
         gauges.insert((name, labels.into()), value);
     }
 
@@ -255,39 +249,15 @@ impl Metrics {
 
     /// The Prometheus text exposition format.
     pub fn render(&self) -> String {
-        let mut out = String::new();
-        let counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let gauges = self
-            .gauges
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut out = String::with_capacity(4096);
+        let counters = lock_unpoisoned(&self.counters).clone();
+        let gauges = lock_unpoisoned(&self.gauges).clone();
         for (name, kind, help) in CATALOG {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
-            let series: Vec<(&String, String)> = if *kind == "counter" {
-                counters
-                    .iter()
-                    .filter(|((counter, _), _)| counter == name)
-                    .map(|((_, labels), value)| (labels, value.to_string()))
-                    .collect()
+            if *kind == "counter" {
+                write_series(&mut out, name, &counters);
             } else {
-                gauges
-                    .iter()
-                    .filter(|((gauge, _), _)| gauge == name)
-                    .map(|((_, labels), value)| (labels, value.to_string()))
-                    .collect()
-            };
-            for (labels, value) in series {
-                let labels = if labels.is_empty() {
-                    String::new()
-                } else {
-                    format!("{{{labels}}}")
-                };
-                let _ = writeln!(out, "{name}{labels} {value}");
+                write_series(&mut out, name, &gauges);
             }
         }
         for ((name, help), histogram) in HISTOGRAMS.iter().zip(&self.histograms) {
@@ -305,19 +275,43 @@ impl Metrics {
     }
 }
 
+fn write_series<V: std::fmt::Display>(
+    out: &mut String,
+    name: &'static str,
+    map: &BTreeMap<(&'static str, String), V>,
+) {
+    for ((_, series_labels), value) in map
+        .range((name, String::new())..)
+        .take_while(|((key, _), _)| *key == name)
+    {
+        if series_labels.is_empty() {
+            let _ = writeln!(out, "{name} {value}");
+        } else {
+            let _ = writeln!(out, "{name}{{{series_labels}}} {value}");
+        }
+    }
+}
+
 /// Formats Prometheus labels, escaping values.
 pub fn labels(pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .map(|(key, value)| {
-            let value = value
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n");
-            format!("{key}=\"{value}\"")
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut out = String::new();
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push_str("=\"");
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+    }
+    out
 }
 
 #[cfg(test)]

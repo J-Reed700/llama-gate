@@ -28,9 +28,7 @@ impl Usage {
         let (generated, millis) = (self.generated?, self.decode_ms?);
         (generated > 1 && millis > 0.0).then(|| (generated - 1) as f64 * 1000.0 / millis)
     }
-}
 
-impl Usage {
     /// Tokens the slot holds after the request: prompt plus generated.
     pub fn resident(&self, measured_prompt: u64) -> Option<u64> {
         let generated = self.generated?;

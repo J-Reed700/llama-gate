@@ -150,17 +150,7 @@ impl Engine {
         let backend = self.name(slot.backend);
         let isolated_slots = self.has_isolated_slots(slot.backend);
         tokio::spawn(async move {
-            let (outcome, detail) = evict(
-                &tools.server,
-                &tools.store,
-                tools.namespace.as_deref(),
-                &tools.sender,
-                &backend,
-                slot,
-                save,
-                isolated_slots,
-            )
-            .await;
+            let (outcome, detail) = evict(&tools, &backend, slot, save, isolated_slots).await;
             let _ = tools.sender.send(Message::Outcome {
                 event: Event::Evicted {
                     slot,
@@ -178,35 +168,22 @@ impl Engine {
             return;
         };
         let backend = self.name(slot.backend);
-        let filename =
-            snapshot_filename(tools.store.as_ref(), tools.namespace.as_deref(), snapshot);
         tokio::spawn(async move {
             let started = Instant::now();
-            let outcome = match tools.server.save(slot.index, &filename).await {
-                Ok(report) if report.tokens == Some(0) => {
-                    let _ = tools.sender.send(Message::ClearedBehind(slot.backend));
-                    if let Some(store) = tools.store {
-                        let ns = tools.namespace;
-                        tokio::task::spawn_blocking(move || {
-                            store.delete_in(ns.as_deref(), snapshot)
-                        });
-                    }
-                    SaveOutcome::Failed
-                }
-                Ok(report) => SaveOutcome::Saved {
+            let outcome = match tools
+                .save_slot(
+                    &backend,
+                    slot,
+                    snapshot,
+                    "saving the shared context failed; its unshared part will be lost",
+                )
+                .await
+            {
+                Some(report) => SaveOutcome::Saved {
                     bytes: report.bytes.max(1),
                     tokens: report.tokens.unwrap_or(0),
                 },
-                Err(ServerError::Unsupported(reason)) => {
-                    let _ = tools
-                        .sender
-                        .send(Message::SwapUnsupported(slot.backend, reason));
-                    SaveOutcome::Failed
-                }
-                Err(error) => {
-                    warn!(backend, slot = slot.index, %error, "saving the shared context failed; its unshared part will be lost");
-                    SaveOutcome::Failed
-                }
+                None => SaveOutcome::Failed,
             };
             let millis = started.elapsed().as_millis() as u64;
             let detail = match outcome {
@@ -243,8 +220,7 @@ impl Engine {
             return;
         };
         let backend = self.name(slot.backend);
-        let filename =
-            snapshot_filename(tools.store.as_ref(), tools.namespace.as_deref(), snapshot);
+        let filename = tools.snapshot_filename(snapshot);
         tokio::spawn(async move {
             let started = Instant::now();
             let result = tools.server.restore(slot.index, &filename).await;
@@ -340,17 +316,7 @@ impl Engine {
         tokio::spawn(async move {
             // The handler drops its connection; the server then stops the
             // request and runs the save, which it defers until it has.
-            let (outcome, detail) = evict(
-                &tools.server,
-                &tools.store,
-                tools.namespace.as_deref(),
-                &tools.sender,
-                &backend,
-                slot,
-                save,
-                isolated_slots,
-            )
-            .await;
+            let (outcome, detail) = evict(&tools, &backend, slot, save, isolated_slots).await;
             let _ = tools.sender.send(Message::Outcome {
                 event: Event::Preempted {
                     slot,
@@ -442,52 +408,73 @@ struct BackendTools {
     clock: Clock,
 }
 
-fn snapshot_filename(
-    store: Option<&SnapshotStore>,
-    namespace: Option<&str>,
-    snapshot: SnapshotId,
-) -> String {
-    match store {
-        Some(store) => store.filename_for(namespace, snapshot),
-        None => SnapshotStore::filename(snapshot),
+impl BackendTools {
+    fn snapshot_filename(&self, snapshot: SnapshotId) -> String {
+        match self.store.as_ref() {
+            Some(store) => store.filename_for(self.namespace.as_deref(), snapshot),
+            None => SnapshotStore::filename(snapshot),
+        }
+    }
+
+    fn delete_snapshot(&self, snapshot: SnapshotId) {
+        if let Some(store) = self.store.clone() {
+            let namespace = self.namespace.clone();
+            tokio::task::spawn_blocking(move || store.delete_in(namespace.as_deref(), snapshot));
+        }
+    }
+
+    async fn save_slot(
+        &self,
+        backend: &str,
+        slot: SlotId,
+        snapshot: SnapshotId,
+        failure_message: &str,
+    ) -> Option<gate_llama::SlotReport> {
+        let filename = self.snapshot_filename(snapshot);
+        match self.server.save(slot.index, &filename).await {
+            Ok(report) if report.tokens == Some(0) => {
+                let _ = self.sender.send(Message::ClearedBehind(slot.backend));
+                self.delete_snapshot(snapshot);
+                None
+            }
+            Ok(report) => Some(report),
+            Err(ServerError::Unsupported(reason)) => {
+                let _ = self
+                    .sender
+                    .send(Message::SwapUnsupported(slot.backend, reason));
+                None
+            }
+            Err(error) => {
+                warn!(backend, slot = slot.index, %error, "{failure_message}");
+                None
+            }
+        }
     }
 }
 
 /// Saves (when asked) and erases a slot, for an eviction or a pause.
-#[allow(clippy::too_many_arguments)]
 async fn evict(
-    server: &Server,
-    store: &Option<SnapshotStore>,
-    namespace: Option<&str>,
-    sender: &mpsc::UnboundedSender<Message>,
+    tools: &BackendTools,
     backend: &str,
     slot: SlotId,
     save: Option<SnapshotId>,
     isolated_slots: bool,
 ) -> (EvictOutcome, Value) {
     let started = Instant::now();
-    let mut saved = None;
-    if let Some(snapshot) = save {
-        let filename = snapshot_filename(store.as_ref(), namespace, snapshot);
-        match server.save(slot.index, &filename).await {
-            Ok(report) if report.tokens == Some(0) => {
-                let _ = sender.send(Message::ClearedBehind(slot.backend));
-                if let Some(store) = store.clone() {
-                    let ns = namespace.map(str::to_owned);
-                    tokio::task::spawn_blocking(move || store.delete_in(ns.as_deref(), snapshot));
-                }
-            }
-            Ok(report) => saved = Some((snapshot, report)),
-            Err(ServerError::Unsupported(reason)) => {
-                let _ = sender.send(Message::SwapUnsupported(slot.backend, reason));
-            }
-            Err(error) => {
-                warn!(backend, slot = slot.index, %error, "saving the context failed; it will be discarded")
-            }
-        }
-    }
+    let saved = match save {
+        Some(snapshot) => tools
+            .save_slot(
+                backend,
+                slot,
+                snapshot,
+                "saving the context failed; it will be discarded",
+            )
+            .await
+            .map(|report| (snapshot, report)),
+        None => None,
+    };
     let millis = || started.elapsed().as_millis() as u64;
-    match server.erase(slot.index).await {
+    match tools.server.erase(slot.index).await {
         Ok(_) => match saved {
             Some((snapshot, report)) => {
                 info!(
@@ -528,11 +515,8 @@ async fn evict(
         }
         Err(error) => {
             warn!(backend, slot = slot.index, %error, "clearing the slot failed; it will be retried");
-            if let Some((snapshot, _)) = saved
-                && let Some(store) = store.clone()
-            {
-                let ns = namespace.map(str::to_owned);
-                tokio::task::spawn_blocking(move || store.delete_in(ns.as_deref(), snapshot));
+            if let Some((snapshot, _)) = saved {
+                tools.delete_snapshot(snapshot);
             }
             (
                 EvictOutcome::Failed,

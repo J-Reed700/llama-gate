@@ -20,7 +20,7 @@ use crate::{Server, ServerError};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Prompts shorter than this are tokenized whole: it is cheap already.
 const MIN_TEXT: usize = 16 * 1024;
@@ -272,19 +272,21 @@ impl TokenCache {
         })
     }
 
-    fn disabled(&self, namespace: &str) -> bool {
-        let inner = self
-            .inner
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.models.get(namespace).is_some_and(|(_, off)| *off)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn disabled(&self, namespace: &str) -> bool {
+        self.lock()
+            .models
+            .get(namespace)
+            .is_some_and(|(_, off)| *off)
     }
 
     fn disable(&self, namespace: &str) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.lock();
         inner.models.entry(namespace.to_owned()).or_default().1 = true;
         let mut removed_tokens = 0usize;
         inner.entries.retain(|_, entry| {
@@ -300,10 +302,7 @@ impl TokenCache {
 
     /// Counts an incremental result and says whether to verify it.
     fn due_for_check(&self, namespace: &str) -> bool {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.lock();
         let count = &mut inner.models.entry(namespace.to_owned()).or_default().0;
         *count += 1;
         *count <= VERIFY_FIRST || (*count - VERIFY_FIRST).is_multiple_of(self.verify_every)
@@ -311,10 +310,7 @@ impl TokenCache {
 
     /// The cached head reaching furthest: its index among `keys`, and tokens.
     fn longest(&self, keys: &[[u8; 32]]) -> Option<(usize, Arc<[i32]>)> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.lock();
         inner.clock += 1;
         let clock = inner.clock;
         keys.iter().enumerate().rev().find_map(|(index, key)| {
@@ -325,10 +321,7 @@ impl TokenCache {
     }
 
     fn insert(&self, namespace: &str, key: [u8; 32], tokens: Arc<[i32]>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.lock();
         if tokens.len() > self.capacity {
             return;
         }

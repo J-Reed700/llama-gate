@@ -100,3 +100,41 @@ pub(super) fn with_request_id(mut response: Response, request_id: &str) -> Respo
     }
     response
 }
+
+pub(super) fn switch_error_response(problem: SwitchError) -> Response {
+    match problem {
+        SwitchError::UnknownModel(_) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            problem.to_string(),
+        ),
+        SwitchError::Cooldown { remaining, .. } => {
+            let mut response = error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                problem.to_string(),
+            );
+            let retry_after = remaining.as_secs().max(1).to_string();
+            if let Ok(value) = HeaderValue::from_str(&retry_after) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        }
+        SwitchError::Busy { .. } => {
+            let mut response = error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                problem.to_string(),
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            response
+        }
+        SwitchError::Transport(_) | SwitchError::Remote { .. } | SwitchError::Protocol(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            problem.to_string(),
+        ),
+    }
+}

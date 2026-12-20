@@ -263,7 +263,7 @@ impl Measurer {
         match prompt {
             Prompt::Text(text) => Some(text.len()),
             Prompt::Tokens(tokens) => Some(tokens.len() * 2),
-            Prompt::Chat(chat) => Some(text_only(chat).to_string().len()),
+            Prompt::Chat(chat) => Some(serialized_byte_len(&text_only(chat))),
             Prompt::Many(items) => items.iter().map(Self::size_of).sum(),
             Prompt::Unknown => None,
         }
@@ -286,6 +286,25 @@ impl Measurer {
         let ratio = self.config.bytes_per_token.max(6.0);
         (size as f64 / ratio).ceil() as Tokens
     }
+}
+
+/// Counts the serialized JSON byte length of `value` without allocating an
+/// intermediate string.
+fn serialized_byte_len(value: &Value) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 /// The chat with media parts removed, so rendering the template or estimating

@@ -138,12 +138,7 @@ impl Server {
                 "upstream must be an http:// or https:// URL, got {base:?}"
             )));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect)
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()
-            .map_err(|error| ServerError::Invalid(error.to_string()))?;
+        let http = Self::build_http_client(timeouts.connect, None)?;
         Ok(Self {
             base,
             http,
@@ -159,14 +154,24 @@ impl Server {
         let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| ServerError::Invalid("the API key is not a valid header value".into()))?;
         headers.insert(reqwest::header::AUTHORIZATION, value);
-        self.http = reqwest::Client::builder()
-            .connect_timeout(self.timeouts.connect)
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .default_headers(headers)
-            .build()
-            .map_err(|error| ServerError::Invalid(error.to_string()))?;
+        self.http = Self::build_http_client(self.timeouts.connect, Some(headers))?;
         Ok(self)
+    }
+
+    fn build_http_client(
+        connect_timeout: Duration,
+        headers: Option<reqwest::header::HeaderMap>,
+    ) -> Result<reqwest::Client, ServerError> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90));
+        if let Some(headers) = headers {
+            builder = builder.default_headers(headers);
+        }
+        builder
+            .build()
+            .map_err(|error| ServerError::Invalid(error.to_string()))
     }
 
     /// Addresses every call to `model`, for a server in router mode.

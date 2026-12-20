@@ -241,33 +241,33 @@ impl SnapshotStore {
                 remove(&path);
             }
         }
+        let filename_with_prefix = |id: SnapshotId| format!("{prefix}{:016}{SUFFIX}", id.0);
         let listed: BTreeSet<String> = loaded
             .index
             .iter()
-            .map(|meta| self.filename_for(Some(namespace), meta.id))
+            .map(|meta| filename_with_prefix(meta.id))
             .collect();
         let mut present = BTreeSet::new();
         for (name, path, size) in gate_files_with_prefix(slot_dir, &prefix) {
-            if is_temporary(&name)
-                || (snapshot_id_with_prefix(&name, &prefix).is_some() && !listed.contains(&name))
-            {
+            let id = snapshot_id_with_prefix(&name, &prefix);
+            if is_temporary(&name) || (id.is_some() && !listed.contains(&name)) {
                 if remove(&path) {
-                    if snapshot_id_with_prefix(&name, &prefix).is_some() {
+                    if id.is_some() {
                         loaded.removed += 1;
                         loaded.removed_bytes += size;
                     }
-                } else if let Some(id) = snapshot_id_with_prefix(&name, &prefix) {
+                } else if let Some(id) = id {
                     // Still there: never hand out its id again.
                     loaded.index.skip_past(id);
                 }
-            } else if snapshot_id_with_prefix(&name, &prefix).is_some() {
+            } else if id.is_some() {
                 present.insert(name);
             }
         }
         let missing: Vec<SnapshotId> = loaded
             .index
             .iter()
-            .filter(|meta| !present.contains(&self.filename_for(Some(namespace), meta.id)))
+            .filter(|meta| !present.contains(&filename_with_prefix(meta.id)))
             .map(|meta| meta.id)
             .collect();
         loaded.dropped = missing.len();

@@ -103,16 +103,7 @@ pub(super) async fn relay(
             );
         }
     };
-    let status = response.status();
-    let mut builder = Response::builder().status(status.as_u16());
-    for (name, value) in response.headers() {
-        if !is_hop_by_hop(name.as_str()) && *name != REQUEST_ID_HEADER {
-            builder = builder.header(name.as_str(), value.as_bytes());
-        }
-    }
-    if let Ok(value) = HeaderValue::from_str(request_id) {
-        builder = builder.header(REQUEST_ID_HEADER, value);
-    }
+    let builder = mirror_headers(&response, request_id);
     let stream = LeasedRelayStream {
         inner: response.bytes_stream(),
         _lease: lease,
@@ -122,18 +113,39 @@ pub(super) async fn relay(
         .unwrap_or_else(|_| with_request_id(StatusCode::BAD_GATEWAY.into_response(), request_id))
 }
 
+/// Copies an upstream response's status and end-to-end headers onto a new
+/// response builder and attaches `x-request-id`.
+pub(super) fn mirror_headers(
+    response: &reqwest::Response,
+    request_id: &str,
+) -> axum::http::response::Builder {
+    let mut builder = Response::builder().status(response.status().as_u16());
+    for (name, value) in response.headers() {
+        if !is_hop_by_hop(name.as_str()) && *name != REQUEST_ID_HEADER {
+            builder = builder.header(name.as_str(), value.as_bytes());
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(request_id) {
+        builder = builder.header(REQUEST_ID_HEADER, value);
+    }
+    builder
+}
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+];
+
 pub(super) fn is_hop_by_hop(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-    )
+    HOP_BY_HOP_HEADERS
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
 }

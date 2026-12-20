@@ -231,23 +231,23 @@ pub async fn apply_reload(state: &AppState) -> Result<Vec<String>, ReloadError> 
     let switcher = if config.switcher == current.config.switcher {
         current.switcher.clone()
     } else {
-        match &config.switcher {
-            Some(switcher_config) => {
-                let transport = HttpTransport::new(switcher_config).map_err(|error| {
+        config
+            .switcher
+            .clone()
+            .map(|switcher_config| {
+                Switcher::from_config_with_runtime(
+                    switcher_config,
+                    &state.switcher_state,
+                    Some(state.backend_sync.clone()),
+                )
+                .map(Arc::new)
+                .map_err(|error| {
                     ReloadError::Config(crate::config::ConfigError::Invalid(vec![format!(
                         "switcher: {error}"
                     )]))
-                })?;
-                let built = Switcher::with_runtime(
-                    switcher_config.clone(),
-                    Arc::new(transport),
-                    &state.switcher_state,
-                    Some(state.backend_sync.clone()),
-                );
-                Some(Arc::new(built))
-            }
-            None => None,
-        }
+                })
+            })
+            .transpose()?
     };
     state.handle.reconfigure(config.clone()).await?;
     state.config_tx.send_replace(config.clone());
@@ -381,14 +381,17 @@ pub(super) async fn models(
                 owns_key,
                 request_id: &request_id,
             },
-        );
+        )
+        .timeout(LIVE_MODEL_PROBE_TIMEOUT);
         match upstream.send().await {
-            Ok(response) if response.status().is_success() => response
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|value| value.get("data").and_then(Value::as_array).cloned())
-                .unwrap_or_default(),
+            Ok(response) if response.status().is_success() => {
+                tokio::time::timeout(LIVE_MODEL_PROBE_TIMEOUT, response.json::<Value>())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|value| value.get("data").and_then(Value::as_array).cloned())
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         }
     } else {
@@ -437,15 +440,15 @@ fn model_entry_json(id: &str, capacity: u64) -> Value {
 }
 
 fn merge_switcher_models(data: &mut Vec<Value>, switcher: &Switcher, default_capacity: u64) {
-    let existing: Vec<String> = data
-        .iter()
-        .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
+    let existing_len = data.len();
     for entry in switcher.models() {
-        if existing
-            .iter()
-            .any(|present| present.eq_ignore_ascii_case(&entry.id))
-        {
+        let already_present = data[..existing_len].iter().any(|present| {
+            present
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(&entry.id))
+        });
+        if already_present {
             continue;
         }
         let capacity = entry.capacity.unwrap_or(default_capacity);
