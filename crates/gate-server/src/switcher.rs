@@ -620,7 +620,8 @@ impl Switcher {
         }
     }
 
-    /// Updates the cached backend live model ID using the current epoch.
+    /// Sets the cached backend live model ID without an epoch check. Use
+    /// [`Self::set_live_model_id_for_epoch`] when a concurrent switch must win.
     pub fn set_live_model_id(&self, id: String) {
         if id.is_empty() {
             return;
