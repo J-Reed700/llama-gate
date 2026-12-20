@@ -166,20 +166,19 @@ impl SnapshotStore {
     /// The file name the server is asked to use for a snapshot in single-model
     /// mode. Only characters llama.cpp's filename validation accepts.
     pub fn filename(id: SnapshotId) -> String {
-        format!("{PREFIX}{:016}{SUFFIX}", id.0)
+        filename_with_prefix(PREFIX, id)
     }
 
     /// The file name the server is asked to use for a snapshot under
     /// `namespace`. In namespaced mode, includes the namespace tag so two
     /// models sharing `--slot-save-path` never collide or wipe each other.
     pub fn filename_for(&self, namespace: Option<&str>, id: SnapshotId) -> String {
-        if self.inner.namespaced
-            && let Some(ns) = namespace
-        {
-            let tag = Self::namespace_tag(ns);
-            return format!("{PREFIX}{tag}-{:016}{SUFFIX}", id.0);
+        match namespace {
+            Some(ns) if self.inner.namespaced => {
+                filename_with_prefix(&self.snapshot_prefix(ns), id)
+            }
+            _ => Self::filename(id),
         }
-        Self::filename(id)
     }
 
     fn index_directory(&self, namespace: &str) -> PathBuf {
@@ -241,11 +240,10 @@ impl SnapshotStore {
                 remove(&path);
             }
         }
-        let filename_with_prefix = |id: SnapshotId| format!("{prefix}{:016}{SUFFIX}", id.0);
         let listed: BTreeSet<String> = loaded
             .index
             .iter()
-            .map(|meta| filename_with_prefix(meta.id))
+            .map(|meta| filename_with_prefix(&prefix, meta.id))
             .collect();
         let mut present = BTreeSet::new();
         for (name, path, size) in gate_files_with_prefix(slot_dir, &prefix) {
@@ -267,7 +265,7 @@ impl SnapshotStore {
         let missing: Vec<SnapshotId> = loaded
             .index
             .iter()
-            .filter(|meta| !present.contains(&filename_with_prefix(meta.id)))
+            .filter(|meta| !present.contains(&filename_with_prefix(&prefix, meta.id)))
             .map(|meta| meta.id)
             .collect();
         loaded.dropped = missing.len();
@@ -418,6 +416,10 @@ fn gate_files_with_prefix(directory: &Path, prefix: &str) -> Vec<(String, PathBu
             })
         })
         .collect()
+}
+
+fn filename_with_prefix(prefix: &str, id: SnapshotId) -> String {
+    format!("{prefix}{:016}{SUFFIX}", id.0)
 }
 
 fn snapshot_id_with_prefix(name: &str, prefix: &str) -> Option<SnapshotId> {

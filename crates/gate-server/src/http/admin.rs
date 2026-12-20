@@ -381,19 +381,8 @@ pub(super) async fn models(
                 owns_key,
                 request_id: &request_id,
             },
-        )
-        .timeout(LIVE_MODEL_PROBE_TIMEOUT);
-        match upstream.send().await {
-            Ok(response) if response.status().is_success() => {
-                tokio::time::timeout(LIVE_MODEL_PROBE_TIMEOUT, response.json::<Value>())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|value| value.get("data").and_then(Value::as_array).cloned())
-                    .unwrap_or_default()
-            }
-            _ => Vec::new(),
-        }
+        );
+        probe_upstream_models(upstream, LIVE_MODEL_PROBE_TIMEOUT).await
     } else {
         state
             .models
@@ -423,6 +412,21 @@ pub(super) async fn models(
         axum::Json(json!({"object": "list", "data": data})).into_response(),
         &request_id,
     )
+}
+
+/// Queries a single backend's `/v1/models` with a total request timeout
+/// covering connect, response headers, and body read, falling back to an empty
+/// list on timeout, error, or malformed JSON.
+async fn probe_upstream_models(upstream: reqwest::RequestBuilder, timeout: Duration) -> Vec<Value> {
+    match upstream.timeout(timeout).send().await {
+        Ok(response) if response.status().is_success() => response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|value| value.get("data").and_then(Value::as_array).cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 fn model_entry_json(id: &str, capacity: u64) -> Value {
@@ -534,5 +538,151 @@ mod tests {
         assert_eq!(without_ctx["id"], "unknown-ctx");
         assert!(without_ctx.get("context_length").is_none());
         assert!(without_ctx.get("meta").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_upstream_models_falls_back_on_header_or_body_timeout_and_merges_switcher_models()
+    {
+        use crate::config::{SwitcherConfig, SwitcherModel};
+        use crate::switcher::{BoxFuture, RemoteStatus, RemoteSwitch, SwitchTransport};
+        use crate::units::Span;
+
+        #[derive(Debug)]
+        struct DummyTransport;
+        impl SwitchTransport for DummyTransport {
+            fn status(&self) -> BoxFuture<'_, Result<RemoteStatus, SwitchError>> {
+                Box::pin(async { Ok(RemoteStatus::default()) })
+            }
+            fn switch<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<RemoteSwitch, SwitchError>> {
+                Box::pin(async { Ok(RemoteSwitch::default()) })
+            }
+        }
+
+        let app = Router::new()
+            .route(
+                "/stall-headers",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    axum::Json(json!({"data": [{"id": "too-late"}]}))
+                }),
+            )
+            .route(
+                "/stall-body",
+                get(|| async {
+                    let stream = futures_util::stream::unfold(0u8, |step| async move {
+                        match step {
+                            0 => Some((
+                                Ok::<_, std::io::Error>(Bytes::from_static(b"{\"data\":[")),
+                                1,
+                            )),
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                None
+                            }
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/ok",
+                get(|| async {
+                    axum::Json(json!({
+                        "data": [{"id": "Model-Alpha", "object": "model", "owned_by": "backend"}]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let switcher = Switcher::with_transport(
+            SwitcherConfig {
+                url: "http://127.0.0.1:8089".into(),
+                token: None,
+                token_env: String::new(),
+                timeout: Span::secs(30),
+                status_timeout: Span::secs(5),
+                drain_timeout: None,
+                ready_timeout: Span::secs(5),
+                cooldown: Span::secs(0),
+                models: vec![
+                    SwitcherModel {
+                        id: "model-alpha".into(),
+                        capacity: Some(65_536),
+                        ..SwitcherModel::default()
+                    },
+                    SwitcherModel {
+                        id: "model-beta".into(),
+                        capacity: None,
+                        ..SwitcherModel::default()
+                    },
+                ],
+            },
+            Arc::new(DummyTransport),
+        );
+
+        let client = reqwest::Client::new();
+        let short_timeout = Duration::from_millis(100);
+
+        // Stalling before headers times out promptly and falls back to switcher models.
+        let started = Instant::now();
+        let mut header_timeout_data = probe_upstream_models(
+            client.get(format!("http://{addr}/stall-headers")),
+            short_timeout,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "header stall probe took {:?}",
+            started.elapsed()
+        );
+        assert!(header_timeout_data.is_empty());
+        merge_switcher_models(&mut header_timeout_data, &switcher, 32_768);
+        assert_eq!(header_timeout_data.len(), 2);
+        assert_eq!(header_timeout_data[0]["id"], "model-alpha");
+        assert_eq!(header_timeout_data[0]["context_length"], 65_536);
+        assert_eq!(header_timeout_data[1]["id"], "model-beta");
+        assert_eq!(header_timeout_data[1]["context_length"], 32_768);
+
+        // Stalling after 200 OK headers also times out under the single reqwest timeout.
+        let started = Instant::now();
+        let mut body_timeout_data = probe_upstream_models(
+            client.get(format!("http://{addr}/stall-body")),
+            short_timeout,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "body stall probe took {:?}",
+            started.elapsed()
+        );
+        assert!(body_timeout_data.is_empty());
+        merge_switcher_models(&mut body_timeout_data, &switcher, 32_768);
+        assert_eq!(body_timeout_data.len(), 2);
+
+        // Healthy upstream entry is preserved and deduplicated case-insensitively.
+        let mut ok_data = probe_upstream_models(
+            client.get(format!("http://{addr}/ok")),
+            LIVE_MODEL_PROBE_TIMEOUT,
+        )
+        .await;
+        merge_switcher_models(&mut ok_data, &switcher, 32_768);
+        assert_eq!(ok_data.len(), 2);
+        assert_eq!(ok_data[0]["id"], "Model-Alpha");
+        assert_eq!(ok_data[0]["owned_by"], "backend");
+        assert_eq!(ok_data[1]["id"], "model-beta");
+
+        server.abort();
     }
 }

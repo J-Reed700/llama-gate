@@ -511,4 +511,48 @@ mod tests {
             .await;
         assert!(zero_m.prompt < 200, "got {}", zero_m.prompt);
     }
+
+    #[test]
+    fn serialized_byte_len_matches_serde_json_to_string_across_types() {
+        let cases = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-42),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            json!(0.0),
+            json!(-12.345),
+            json!(1.0e20),
+            json!(""),
+            json!("plain ascii"),
+            json!("quotes \" and backslashes \\ and controls \n\r\t\u{0000}\u{001f}"),
+            json!("Unicode: 日本語 🚀 café — naïve"),
+            json!([]),
+            json!({}),
+            json!([null, true, false, 1, -2.5, "x\"y", [], {}]),
+            json!({
+                "model": "org/model:Q4_K_M",
+                "messages": [
+                    {"role": "system", "content": "Line 1\nLine \"2\" \\ 日本語"},
+                    {"role": "user", "content": [{"type": "text", "text": "🚀\t\u{0008}done"}]}
+                ],
+                "temperature": 0.7,
+                "max_tokens": 512,
+                "stream": false,
+                "stop": null,
+                "nested": {"empty_arr": [], "empty_obj": {}, "flags": [true, false, null]}
+            }),
+        ];
+
+        for value in cases {
+            let expected = serde_json::to_string(&value).unwrap().len();
+            assert_eq!(
+                serialized_byte_len(&value),
+                expected,
+                "mismatch for {value}"
+            );
+        }
+    }
 }

@@ -354,4 +354,77 @@ mod tests {
         assert!(text.contains("llama_gate_prefix_cache_hits_total 2"));
         assert!(text.contains("# TYPE llama_gate_requests_waiting gauge"));
     }
+
+    #[test]
+    fn write_series_isolates_shared_name_prefixes_and_handles_empty_vs_labeled_series() {
+        let mut map = BTreeMap::new();
+        map.insert(("bar", String::new()), 1u64);
+        map.insert(("foo", String::new()), 2u64);
+        map.insert(("foo", labels(&[("a", "1")])), 3u64);
+        map.insert(("foo_total", String::new()), 4u64);
+        map.insert(("foo_total", labels(&[("a", "2")])), 5u64);
+        map.insert(("foobar", String::new()), 6u64);
+
+        let mut foo_out = String::new();
+        write_series(&mut foo_out, "foo", &map);
+        assert_eq!(foo_out, "foo 2\nfoo{a=\"1\"} 3\n");
+
+        let mut foo_total_out = String::new();
+        write_series(&mut foo_total_out, "foo_total", &map);
+        assert_eq!(foo_total_out, "foo_total 4\nfoo_total{a=\"2\"} 5\n");
+
+        let mut missing_out = String::new();
+        write_series(&mut missing_out, "fo", &map);
+        assert!(missing_out.is_empty());
+    }
+
+    #[test]
+    fn render_isolates_catalog_metrics_with_shared_prefixes_and_empty_vs_non_empty_labels() {
+        let metrics = Metrics::default();
+        metrics.count("llama_gate_requests_total", String::new(), 1);
+        metrics.count(
+            "llama_gate_requests_total",
+            labels(&[("class", "interactive")]),
+            4,
+        );
+        metrics.set("llama_gate_requests_waiting", String::new(), 2.0);
+        metrics.set("llama_gate_requests_running", String::new(), 3.0);
+        metrics.set("llama_gate_snapshots", labels(&[("backend", "b0")]), 7.0);
+        metrics.set(
+            "llama_gate_snapshot_bytes",
+            labels(&[("backend", "b0")]),
+            4096.0,
+        );
+
+        let text = metrics.render();
+        assert!(text.contains("# TYPE llama_gate_requests_total counter\nllama_gate_requests_total 1\nllama_gate_requests_total{class=\"interactive\"} 4\n"), "{text}");
+        assert!(
+            text.contains(
+                "# TYPE llama_gate_requests_waiting gauge\nllama_gate_requests_waiting 2\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "# TYPE llama_gate_requests_running gauge\nllama_gate_requests_running 3\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "# TYPE llama_gate_snapshots gauge\nllama_gate_snapshots{backend=\"b0\"} 7\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("# TYPE llama_gate_snapshot_bytes gauge\nllama_gate_snapshot_bytes{backend=\"b0\"} 4096\n"), "{text}");
+    }
+
+    #[test]
+    fn labels_escapes_backslashes_quotes_and_newlines() {
+        assert_eq!(labels(&[]), "");
+        assert_eq!(
+            labels(&[("path", r#"C:\tmp\a"b"#), ("note", "line1\nline2\\end\"ok"),]),
+            r#"path="C:\\tmp\\a\"b",note="line1\nline2\\end\"ok""#
+        );
+    }
 }

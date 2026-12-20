@@ -620,13 +620,19 @@ impl Switcher {
         }
     }
 
-    /// Sets the cached backend live model ID without an epoch check. Use
-    /// [`Self::set_live_model_id_for_epoch`] when a concurrent switch must win.
+    /// Sets the cached backend live model ID when no switch is in flight
+    /// (ignored while `switching_to` is set or `id` is empty). Use
+    /// [`Self::set_live_model_id_for_epoch`] when a concurrent switch must win
+    /// across an asynchronous probe.
     pub fn set_live_model_id(&self, id: String) {
         if id.is_empty() {
             return;
         }
-        self.tracker.lock().live_model_id = Some(id);
+        let mut inner = self.tracker.lock();
+        if inner.switching_to.is_some() {
+            return;
+        }
+        inner.live_model_id = Some(id);
     }
 
     /// Reconciles cached state when an external swap is observed on the backend.
@@ -750,8 +756,8 @@ impl Switcher {
         // before releasing the lock to coalesced waiters.
         let (tx, rx) = oneshot::channel();
         let job = DetachedSwitch {
-            guard,
             switching: switching_guard,
+            guard,
             target_id,
             take_lease,
             transport: self.transport.clone(),
@@ -935,9 +941,14 @@ fn record_switch_outcome(metrics: Option<&Metrics>, model: &str, outcome: &str) 
 
 /// Owns the switch mutex and [`SwitchingGuard`] inside a detached task so a
 /// client disconnect mid-swap cannot abandon state updates or backend sync.
+///
+/// Field declaration order is load-bearing: Rust drops struct fields in
+/// declaration order, so `switching` must be declared before `guard` to ensure
+/// `switching_to` is cleared before `self.lock` is released if `DetachedSwitch`
+/// is dropped before `execute()` is first polled.
 struct DetachedSwitch {
-    guard: tokio::sync::OwnedMutexGuard<()>,
     switching: SwitchingGuard,
+    guard: tokio::sync::OwnedMutexGuard<()>,
     target_id: String,
     take_lease: bool,
     transport: Arc<dyn SwitchTransport>,
@@ -952,9 +963,14 @@ impl DetachedSwitch {
         self,
         tx: oneshot::Sender<Result<(SwitchOutcome, Option<ModelLease>), SwitchError>>,
     ) {
+        // Local variables drop in reverse declaration order: bind `_guard`
+        // before `_switching` so `switching_to` is cleared before `self.lock`
+        // is released when `execute()` exits or is cancelled.
+        let _guard = self.guard;
+        let _switching = self.switching;
         let Self {
-            guard: _guard,
-            switching: _switching,
+            switching: _,
+            guard: _,
             target_id,
             take_lease,
             transport,
@@ -1525,5 +1541,115 @@ mod tests {
             "HttpTransport Debug leaked token: {debug}"
         );
         assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn live_model_id_or_epoch_tracks_cache_and_advances_across_switches_and_reconciles() {
+        let transport = Arc::new(MockTransport::new(Some("model-alpha"), Duration::ZERO));
+        let switcher = Switcher::with_transport(test_config(Span::secs(0)), transport);
+
+        // Initially unset: returns Err(0).
+        let initial_epoch = switcher.live_model_id_or_epoch().unwrap_err();
+        assert_eq!(initial_epoch, switcher.epoch());
+
+        // Setting a live ID returns Ok(id).
+        switcher.set_live_model_id("live/custom".into());
+        assert_eq!(
+            switcher.live_model_id_or_epoch().as_deref(),
+            Ok("live/custom")
+        );
+
+        // External reconciliation to another model without a live ID clears the
+        // cached ID and advances the epoch.
+        switcher.reconcile_external(&["model-beta".into()], None);
+        let after_reconcile = switcher.live_model_id_or_epoch().unwrap_err();
+        assert!(after_reconcile > initial_epoch);
+        assert_eq!(after_reconcile, switcher.epoch());
+
+        // Switching populates the new model's live ID and advances the epoch again.
+        let _ = switcher.ensure_model("coder", false).await.unwrap();
+        let after_switch = switcher.epoch();
+        assert!(after_switch > after_reconcile);
+        assert_eq!(
+            switcher.live_model_id_or_epoch().as_deref(),
+            Ok("live/model-alpha")
+        );
+
+        // External reconciliation to an unknown model clears both active and live IDs
+        // and advances the epoch.
+        switcher.reconcile_external(&["unconfigured-model".into()], None);
+        let after_clear = switcher.live_model_id_or_epoch().unwrap_err();
+        assert!(after_clear > after_switch);
+        assert_eq!(after_clear, switcher.epoch());
+    }
+
+    #[test]
+    fn set_live_model_id_sets_when_idle_and_ignores_empty_or_in_flight_switch() {
+        let transport = Arc::new(MockTransport::new(Some("model-alpha"), Duration::ZERO));
+        let switcher = Switcher::with_transport(test_config(Span::secs(0)), transport);
+
+        // Empty ID is ignored.
+        switcher.set_live_model_id(String::new());
+        assert_eq!(switcher.live_model_id(), None);
+
+        // Idle write succeeds.
+        switcher.set_live_model_id("live/alpha".into());
+        assert_eq!(switcher.live_model_id().as_deref(), Some("live/alpha"));
+
+        // While a switch is in flight (`switching_to.is_some()`), writes are ignored.
+        let switching = SwitchingGuard::new(switcher.tracker.clone(), "model-beta".into());
+        assert_eq!(switcher.switching_to().as_deref(), Some("model-beta"));
+        switcher.set_live_model_id("stale-mid-switch".into());
+        assert_eq!(switcher.live_model_id().as_deref(), Some("live/alpha"));
+
+        // Once the switch finishes and `switching_to` clears, writes succeed again.
+        drop(switching);
+        assert_eq!(switcher.switching_to(), None);
+        switcher.set_live_model_id("live/beta".into());
+        assert_eq!(switcher.live_model_id().as_deref(), Some("live/beta"));
+    }
+
+    #[test]
+    fn detached_switch_clears_switching_to_before_releasing_lock_if_dropped_unpolled() {
+        let transport = Arc::new(MockTransport::new(Some("model-alpha"), Duration::ZERO));
+        let switcher = Switcher::with_transport(test_config(Span::secs(0)), transport.clone());
+
+        let guard = switcher.lock.clone().try_lock_owned().unwrap();
+        let switching = SwitchingGuard::new(switcher.tracker.clone(), "model-beta".into());
+        let job = DetachedSwitch {
+            switching,
+            guard,
+            target_id: "model-beta".into(),
+            take_lease: false,
+            transport,
+            sync: None,
+            tracker: switcher.tracker.clone(),
+            metrics: None,
+            config: test_config(Span::secs(0)),
+        };
+
+        // Hold `tracker.lock()` so `SwitchingGuard::drop` blocks when `job` is
+        // dropped on another thread. If `guard` were declared before `switching`,
+        // `guard` would already have been released while `SwitchingGuard::drop`
+        // is blocked, causing `switcher.lock.try_lock()` to succeed.
+        let tracker_guard = switcher.tracker.lock();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            drop(job);
+        });
+        ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        assert!(
+            switcher.lock.try_lock().is_err(),
+            "switch lock must remain held until SwitchingGuard clears switching_to"
+        );
+
+        drop(tracker_guard);
+        dropper.join().unwrap();
+
+        assert!(switcher.lock.try_lock().is_ok());
+        assert!(switcher.switching_to().is_none());
     }
 }
