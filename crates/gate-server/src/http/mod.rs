@@ -43,6 +43,7 @@ mod errors;
 mod relay;
 mod session;
 
+#[cfg(unix)]
 pub use admin::apply_reload;
 use admin::*;
 use errors::*;
