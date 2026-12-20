@@ -414,7 +414,7 @@ pub(super) async fn models(
             .collect()
     };
     if let Some(switcher) = &switcher {
-        merge_switcher_models(&mut data, switcher);
+        merge_switcher_models(&mut data, switcher, state.config().kv.capacity);
     }
     with_request_id(
         axum::Json(json!({"object": "list", "data": data})).into_response(),
@@ -422,24 +422,34 @@ pub(super) async fn models(
     )
 }
 
-fn merge_switcher_models(data: &mut Vec<Value>, switcher: &Switcher) {
+fn model_entry_json(id: &str, capacity: u64) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "llama-gate",
+    });
+    if capacity > 0 {
+        obj["context_length"] = json!(capacity);
+        obj["meta"] = json!({ "n_ctx": capacity });
+    }
+    obj
+}
+
+fn merge_switcher_models(data: &mut Vec<Value>, switcher: &Switcher, default_capacity: u64) {
     let existing: Vec<String> = data
         .iter()
         .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for id in switcher.advertised_models() {
+    for entry in switcher.models() {
         if existing
             .iter()
-            .any(|present| present.eq_ignore_ascii_case(id))
+            .any(|present| present.eq_ignore_ascii_case(&entry.id))
         {
             continue;
         }
-        data.push(json!({
-            "id": id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "llama-gate",
-        }));
+        let capacity = entry.capacity.unwrap_or(default_capacity);
+        data.push(model_entry_json(&entry.id, capacity));
     }
 }
 
@@ -454,23 +464,20 @@ pub(super) async fn model_info(
     if let Some(denied) = not_caller(&state, peer, &headers) {
         return with_request_id(denied, &request_id);
     }
-    let resolved_name = state
+    let default_capacity = state.config().kv.capacity;
+    let resolved = state
         .models
         .find(&model)
-        .map(|id| state.models.name(id))
+        .map(|id| (state.models.name(id), default_capacity))
         .or_else(|| {
-            state
-                .switcher()
-                .and_then(|switcher| switcher.resolve(&model).map(|entry| entry.id.clone()))
+            state.switcher().and_then(|switcher| {
+                switcher
+                    .resolve(&model)
+                    .map(|entry| (entry.id.clone(), entry.capacity.unwrap_or(default_capacity)))
+            })
         });
-    let response = match resolved_name {
-        Some(name) => axum::Json(json!({
-            "id": name,
-            "object": "model",
-            "created": 0,
-            "owned_by": "llama-gate",
-        }))
-        .into_response(),
+    let response = match resolved {
+        Some((name, capacity)) => axum::Json(model_entry_json(&name, capacity)).into_response(),
         None => error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -511,5 +518,18 @@ mod tests {
             parsed_doc["switcher"]["models"],
             json!(["model-alpha", "model-beta"])
         );
+    }
+
+    #[test]
+    fn model_entry_json_advertises_context_capacity_when_nonzero() {
+        let with_ctx = model_entry_json("muse-glimmer", 262_144);
+        assert_eq!(with_ctx["id"], "muse-glimmer");
+        assert_eq!(with_ctx["context_length"], 262_144);
+        assert_eq!(with_ctx["meta"]["n_ctx"], 262_144);
+
+        let without_ctx = model_entry_json("unknown-ctx", 0);
+        assert_eq!(without_ctx["id"], "unknown-ctx");
+        assert!(without_ctx.get("context_length").is_none());
+        assert!(without_ctx.get("meta").is_none());
     }
 }
