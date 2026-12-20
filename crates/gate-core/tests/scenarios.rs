@@ -1204,3 +1204,283 @@ fn estimated_prompt_above_limit_with_fitting_floor_is_admitted_without_truncatin
         "expected TooLarge refusal, got {refused:?}"
     );
 }
+
+#[test]
+fn restarted_with_identical_shape_resets_overrun_partial_and_telemetry() {
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            classes: vec![class("standard", 0)],
+            backfill: None,
+            eviction: EvictionPolicy {
+                partial: true,
+                min_restore_gain: 100,
+                ..EvictionPolicy::default()
+            },
+            max_preemptions: 3,
+            unavailable_after: None,
+        },
+        Box::new(Vtc::default()),
+        Box::new(CostBenefit),
+    );
+    let shape = Shape {
+        model: ModelId(0),
+        layout: Layout::Unified { capacity: 10_000 },
+        slots: 2,
+        swap: false,
+    };
+    let _ = scheduler.handle(Event::BackendUp {
+        backend: BackendId(0),
+        shape,
+        restarted: true,
+        snapshots: None,
+        now: 0,
+    });
+
+    // 1. Trigger a huge overrun (3000 extra tokens) on the backend.
+    let cmds = scheduler.handle(Event::Arrived {
+        ticket: TicketId(1),
+        demand: Demand {
+            client: gate_core::ClientId(1),
+            class: ClassId(0),
+            model: ModelId(0),
+            prompt: 1_000,
+            prompt_floor: None,
+            work: 1_000,
+            generation: 500,
+            min_generation: 1,
+            prefix: prefix(10, 1_000),
+            exclusive: false,
+            pinned: true,
+        },
+        now: 10,
+    });
+    assert!(cmds.iter().any(|c| matches!(c, Command::Dispatch { .. })));
+    let _ = scheduler.handle(Event::Started {
+        ticket: TicketId(1),
+        now: 1_010,
+    });
+    let notices = scheduler.handle(Event::Finished {
+        ticket: TicketId(1),
+        resident: Some(4_500), // reserved was 1500 -> overrun = 3000
+        generated: Some(500),
+        cached: Some(0),
+        now: 2_010,
+    });
+    assert!(
+        notices
+            .iter()
+            .any(|c| matches!(c, Command::Notice(gate_core::Notice::Overran { .. }))),
+        "expected overrun notice, got {notices:?}"
+    );
+
+    // 2. Drive partial reuse to be disabled by feeding 3 partial misses.
+    let shared_head: Vec<i32> = (0..256).collect();
+    for round in 0..3u64 {
+        let mut tokens = shared_head.clone();
+        tokens.extend((0..256).map(|i| 10_000 + (round as i32) * 1_000 + i));
+        let ticket = TicketId(10 + round);
+        let _ = scheduler.handle(Event::Arrived {
+            ticket,
+            demand: Demand {
+                client: gate_core::ClientId(1),
+                class: ClassId(0),
+                model: ModelId(0),
+                prompt: tokens.len() as u64,
+                prompt_floor: None,
+                work: tokens.len() as u64,
+                generation: 100,
+                min_generation: 1,
+                prefix: Prefix::from_tokens(&tokens, 64),
+                exclusive: false,
+                pinned: true,
+            },
+            now: 3_000 + round * 100,
+        });
+        let _ = scheduler.handle(Event::Finished {
+            ticket,
+            resident: Some(612),
+            generated: Some(100),
+            cached: Some(0), // zero cache reuse -> partial miss on rounds 1 & 2
+            now: 3_050 + round * 100,
+        });
+    }
+    // One more miss to ensure partial_misses >= PARTIAL_TRIALS (3).
+    {
+        let mut tokens = shared_head.clone();
+        tokens.extend((0..256).map(|i| 99_000 + i));
+        let ticket = TicketId(20);
+        let _ = scheduler.handle(Event::Arrived {
+            ticket,
+            demand: Demand {
+                client: gate_core::ClientId(1),
+                class: ClassId(0),
+                model: ModelId(0),
+                prompt: tokens.len() as u64,
+                prompt_floor: None,
+                work: tokens.len() as u64,
+                generation: 100,
+                min_generation: 1,
+                prefix: Prefix::from_tokens(&tokens, 64),
+                exclusive: false,
+                pinned: true,
+            },
+            now: 4_000,
+        });
+        let _ = scheduler.handle(Event::Finished {
+            ticket,
+            resident: Some(612),
+            generated: Some(100),
+            cached: Some(0),
+            now: 4_050,
+        });
+    }
+    assert!(
+        !scheduler.status(4_100).backends[0].partial_reuse,
+        "partial reuse should be disabled after repeated misses"
+    );
+
+    // 3. Restart/swap with the EXACT SAME shape: overrun & partial must reset!
+    let _ = scheduler.handle(Event::BackendUp {
+        backend: BackendId(0),
+        shape,
+        restarted: true,
+        snapshots: None,
+        now: 5_000,
+    });
+    assert!(
+        scheduler.status(5_000).backends[0].partial_reuse,
+        "partial reuse must reset on restarted even when shape is identical"
+    );
+
+    // Verify overrun was reset: a request reserving 8,000 + 2,000 = 10,000 fits
+    // cleanly without carrying over the 3,000-token overrun from the old model!
+    let after = scheduler.handle(Event::Arrived {
+        ticket: TicketId(30),
+        demand: Demand {
+            client: gate_core::ClientId(1),
+            class: ClassId(0),
+            model: ModelId(0),
+            prompt: 8_000,
+            prompt_floor: None,
+            work: 8_000,
+            generation: 2_000,
+            min_generation: 1,
+            prefix: prefix(30, 8_000),
+            exclusive: false,
+            pinned: true,
+        },
+        now: 5_010,
+    });
+    assert!(
+        after.iter().any(|c| matches!(
+            c,
+            Command::Dispatch {
+                ticket: TicketId(30),
+                generation: 2_000,
+                ..
+            }
+        )),
+        "overrun must be reset on restart; got {after:?}"
+    );
+    let slot_usage = scheduler.status(5_010).backends[0].slots[0].tokens;
+    assert_eq!(
+        slot_usage, 10_000,
+        "reservation must not include stale overrun"
+    );
+}
+
+#[test]
+fn per_backend_partial_reuse_override_applies_to_status_and_placement() {
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            classes: vec![class("standard", 0)],
+            backfill: None,
+            eviction: EvictionPolicy {
+                partial: true,
+                ..EvictionPolicy::default()
+            },
+            max_preemptions: 3,
+            unavailable_after: None,
+        },
+        Box::new(Vtc::default()),
+        Box::new(CostBenefit),
+    );
+    let shape = Shape {
+        model: ModelId(0),
+        layout: Layout::Unified { capacity: 10_000 },
+        slots: 1,
+        swap: false,
+    };
+    scheduler.set_partial_reuse(BackendId(0), Some(false));
+    let _ = scheduler.handle(Event::BackendUp {
+        backend: BackendId(0),
+        shape,
+        restarted: true,
+        snapshots: None,
+        now: 0,
+    });
+    assert!(!scheduler.status(0).backends[0].partial_reuse);
+
+    scheduler.set_partial_reuse(BackendId(0), Some(true));
+    assert!(scheduler.status(0).backends[0].partial_reuse);
+}
+
+#[test]
+fn head_shadow_uses_min_prompt_for_estimated_blocked_head() {
+    let mut setup = Setup::unified(100_000, 2).swap(false);
+    setup.backfill = Some(Backfill {
+        max_tokens: 16_000,
+        window: 500,
+    });
+    let mut gate = setup.build();
+
+    // Calibrate speed estimates on the backend (prefill 2000 tok/s, decode 100 tok/s).
+    let cal = gate.arrive(1, 2_000, 100, prefix(1, 2_000));
+    assert!(gate.was_dispatched(cal).is_some());
+    gate.advance(1_000);
+    gate.start(cal);
+    gate.advance(1_000);
+    gate.finish(cal, 100);
+
+    // Occupy 80,000 tokens in slot 0 with a running request (1000ms decode remaining).
+    let running = gate.arrive(2, 70_000, 10_000, prefix(2, 70_000));
+    assert!(gate.was_dispatched(running).is_some());
+    gate.advance(1_000);
+    gate.start(running);
+
+    // Blocked head request with conservative estimated prompt=120,000 (> capacity 100,000),
+    // but prompt_floor=40,000 (which fits once slot 0 finishes!).
+    let head = TicketId(3);
+    let _ = gate.scheduler.handle(Event::Arrived {
+        ticket: head,
+        demand: Demand {
+            client: gate_core::ClientId(2),
+            class: ClassId(0),
+            model: ModelId(0),
+            prompt: 120_000,
+            prompt_floor: Some(40_000),
+            work: 120_000,
+            generation: 5_000,
+            min_generation: 1,
+            prefix: Prefix::opaque(120_000),
+            exclusive: false,
+            pinned: true,
+        },
+        now: gate.now,
+    });
+    assert!(
+        gate.was_dispatched(head).is_none(),
+        "estimated head must wait for running slot to free"
+    );
+
+    // Advance 450ms -> remaining_window=50ms, while running still has 550ms decode remaining.
+    gate.advance(450);
+
+    // Backfill with est_runtime ~350ms (> 50ms window, <= 550ms shadow_ms):
+    // ONLY allowed when head_shadow_ms() uses min_prompt() instead of prompt!
+    let backfill = gate.arrive(4, 150, 20, prefix(4, 150));
+    assert!(
+        gate.was_dispatched(backfill).is_some(),
+        "head_shadow_ms must use min_prompt() so estimated head exposes its 550ms shadow"
+    );
+}

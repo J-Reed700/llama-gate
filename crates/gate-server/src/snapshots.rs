@@ -18,6 +18,7 @@
 //! another model are never offered for restore.
 use gate_core::{SnapshotId, SnapshotIndex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use tracing::warn;
 
 const INDEX: &str = "llama-gate-index.json";
 const LOCK: &str = "llama-gate.lock";
+const NAMESPACES_DIR: &str = "namespaces";
 const PREFIX: &str = "llama-gate-";
 const SUFFIX: &str = ".slot";
 const VERSION: u32 = 1;
@@ -41,6 +43,11 @@ pub struct SnapshotStore {
 #[derive(Debug)]
 struct Inner {
     directory: PathBuf,
+    /// When true, each model namespace keeps its own index subdirectory
+    /// (`namespaces/<tag>/llama-gate-index.json`) and namespace-tagged slot
+    /// filenames (`llama-gate-<tag>-<id>.slot`) so swapping models never wipes
+    /// another model's saved snapshots.
+    namespaced: bool,
     /// Serializes every change the gate makes to the directory.
     io: Mutex<()>,
     /// Held for the gate's life: the advisory lock is released with it.
@@ -104,6 +111,17 @@ struct IndexFile {
 impl SnapshotStore {
     /// Takes ownership of `directory` for this gate's life.
     pub fn open(directory: &Path) -> Result<Self, OpenError> {
+        Self::open_with_mode(directory, false)
+    }
+
+    /// Takes ownership of `directory` with per-namespace subdirectories for
+    /// snapshot indexes and namespace-prefixed slot filenames so switching
+    /// models preserves each model's saved snapshots intact.
+    pub fn open_namespaced(directory: &Path) -> Result<Self, OpenError> {
+        Self::open_with_mode(directory, true)
+    }
+
+    fn open_with_mode(directory: &Path, namespaced: bool) -> Result<Self, OpenError> {
         if !directory.is_dir() {
             return Err(OpenError::NotADirectory);
         }
@@ -121,6 +139,7 @@ impl SnapshotStore {
         Ok(Self {
             inner: Arc::new(Inner {
                 directory: directory.to_owned(),
+                namespaced,
                 io: Mutex::new(()),
                 _lock: lock,
             }),
@@ -132,18 +151,64 @@ impl SnapshotStore {
         &self.inner.directory
     }
 
-    /// The file name the server is asked to use for a snapshot. Only
-    /// characters llama.cpp's filename validation accepts.
+    /// Deterministic 16-hex-char tag for a model namespace, safe in both
+    /// subdirectory names and llama.cpp slot filenames.
+    pub fn namespace_tag(namespace: &str) -> String {
+        let digest = Sha256::digest(namespace.as_bytes());
+        let mut tag = String::with_capacity(16);
+        for byte in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(tag, "{byte:02x}");
+        }
+        tag
+    }
+
+    /// The file name the server is asked to use for a snapshot in single-model
+    /// mode. Only characters llama.cpp's filename validation accepts.
     pub fn filename(id: SnapshotId) -> String {
         format!("{PREFIX}{:016}{SUFFIX}", id.0)
+    }
+
+    /// The file name the server is asked to use for a snapshot under
+    /// `namespace`. In namespaced mode, includes the namespace tag so two
+    /// models sharing `--slot-save-path` never collide or wipe each other.
+    pub fn filename_for(&self, namespace: Option<&str>, id: SnapshotId) -> String {
+        if self.inner.namespaced
+            && let Some(ns) = namespace
+        {
+            let tag = Self::namespace_tag(ns);
+            return format!("{PREFIX}{tag}-{:016}{SUFFIX}", id.0);
+        }
+        Self::filename(id)
+    }
+
+    fn index_directory(&self, namespace: &str) -> PathBuf {
+        if self.inner.namespaced {
+            self.inner
+                .directory
+                .join(NAMESPACES_DIR)
+                .join(Self::namespace_tag(namespace))
+        } else {
+            self.inner.directory.clone()
+        }
+    }
+
+    fn snapshot_prefix(&self, namespace: &str) -> String {
+        if self.inner.namespaced {
+            format!("{PREFIX}{}-", Self::namespace_tag(namespace))
+        } else {
+            PREFIX.to_owned()
+        }
     }
 
     /// Loads the index for `namespace` and reconciles it with the files.
     pub fn load(&self, namespace: &str) -> Loaded {
         let _io = self.io();
-        let directory = &self.inner.directory;
+        let slot_dir = &self.inner.directory;
+        let index_dir = self.index_directory(namespace);
+        let prefix = self.snapshot_prefix(namespace);
         let mut loaded = Loaded::default();
-        match std::fs::read(directory.join(INDEX)) {
+        match std::fs::read(index_dir.join(INDEX)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 loaded.started_over = Some(StartOver::Missing);
             }
@@ -155,8 +220,8 @@ impl SnapshotStore {
             }
             Ok(bytes) => match serde_json::from_slice::<IndexFile>(&bytes) {
                 Err(_) => {
-                    let aside = directory.join(format!("{INDEX}.corrupt"));
-                    if let Err(error) = std::fs::rename(directory.join(INDEX), &aside) {
+                    let aside = index_dir.join(format!("{INDEX}.corrupt"));
+                    if let Err(error) = std::fs::rename(index_dir.join(INDEX), &aside) {
                         warn!(%error, "could not set the unreadable snapshot index aside");
                     }
                     loaded.started_over = Some(StartOver::Corrupt);
@@ -170,31 +235,39 @@ impl SnapshotStore {
                 Ok(file) => loaded.index = file.index,
             },
         }
+        // Clean up any unfinished temporary index files in the index directory.
+        for (name, path, _) in gate_files_with_prefix(&index_dir, INDEX) {
+            if is_temporary(&name) {
+                remove(&path);
+            }
+        }
         let listed: BTreeSet<String> = loaded
             .index
             .iter()
-            .map(|meta| Self::filename(meta.id))
+            .map(|meta| self.filename_for(Some(namespace), meta.id))
             .collect();
         let mut present = BTreeSet::new();
-        for (name, path, size) in gate_files(directory) {
-            if is_temporary(&name) || (is_snapshot(&name) && !listed.contains(&name)) {
+        for (name, path, size) in gate_files_with_prefix(slot_dir, &prefix) {
+            if is_temporary(&name)
+                || (snapshot_id_with_prefix(&name, &prefix).is_some() && !listed.contains(&name))
+            {
                 if remove(&path) {
-                    if is_snapshot(&name) {
+                    if snapshot_id_with_prefix(&name, &prefix).is_some() {
                         loaded.removed += 1;
                         loaded.removed_bytes += size;
                     }
-                } else if let Some(id) = snapshot_id(&name) {
+                } else if let Some(id) = snapshot_id_with_prefix(&name, &prefix) {
                     // Still there: never hand out its id again.
                     loaded.index.skip_past(id);
                 }
-            } else if is_snapshot(&name) {
+            } else if snapshot_id_with_prefix(&name, &prefix).is_some() {
                 present.insert(name);
             }
         }
         let missing: Vec<SnapshotId> = loaded
             .index
             .iter()
-            .filter(|meta| !present.contains(&Self::filename(meta.id)))
+            .filter(|meta| !present.contains(&self.filename_for(Some(namespace), meta.id)))
             .map(|meta| meta.id)
             .collect();
         loaded.dropped = missing.len();
@@ -214,14 +287,17 @@ impl SnapshotStore {
         })
         .map_err(std::io::Error::other)?;
         let _io = self.io();
-        let directory = &self.inner.directory;
-        let temporary = directory.join(format!("{INDEX}.{}.tmp", std::process::id()));
+        let index_dir = self.index_directory(namespace);
+        if self.inner.namespaced {
+            std::fs::create_dir_all(&index_dir)?;
+        }
+        let temporary = index_dir.join(format!("{INDEX}.{}.tmp", std::process::id()));
         let written = (|| {
             let mut file = std::fs::File::create(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            std::fs::rename(&temporary, directory.join(INDEX))?;
-            sync_directory(directory)
+            std::fs::rename(&temporary, index_dir.join(INDEX))?;
+            sync_directory(&index_dir)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -229,10 +305,10 @@ impl SnapshotStore {
         written
     }
 
-    /// Deletes a snapshot's file. A file already gone is not an error.
-    pub fn delete(&self, id: SnapshotId) {
+    /// Deletes a snapshot's file within `namespace`. A file already gone is not an error.
+    pub fn delete_in(&self, namespace: Option<&str>, id: SnapshotId) {
         let _io = self.io();
-        remove(&self.inner.directory.join(Self::filename(id)));
+        remove(&self.inner.directory.join(self.filename_for(namespace, id)));
     }
 
     fn io(&self) -> MutexGuard<'_, ()> {
@@ -327,8 +403,8 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The gate's files in `directory`: name, path, and size.
-fn gate_files(directory: &Path) -> Vec<(String, PathBuf, u64)> {
+/// The gate's files in `directory` starting with `prefix`: name, path, and size.
+fn gate_files_with_prefix(directory: &Path, prefix: &str) -> Vec<(String, PathBuf, u64)> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -336,7 +412,7 @@ fn gate_files(directory: &Path) -> Vec<(String, PathBuf, u64)> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with(PREFIX).then(|| {
+            name.starts_with(prefix).then(|| {
                 let size = entry.metadata().map_or(0, |metadata| metadata.len());
                 (name, entry.path(), size)
             })
@@ -344,15 +420,16 @@ fn gate_files(directory: &Path) -> Vec<(String, PathBuf, u64)> {
         .collect()
 }
 
-fn is_snapshot(name: &str) -> bool {
-    snapshot_id(name).is_some()
-}
-
-fn snapshot_id(name: &str) -> Option<SnapshotId> {
-    let digits = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+fn snapshot_id_with_prefix(name: &str, prefix: &str) -> Option<SnapshotId> {
+    let digits = name.strip_prefix(prefix)?.strip_suffix(SUFFIX)?;
     (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| digits.parse().ok().map(SnapshotId))
         .flatten()
+}
+
+#[cfg(test)]
+fn snapshot_id(name: &str) -> Option<SnapshotId> {
+    snapshot_id_with_prefix(name, PREFIX)
 }
 
 /// An index write that never finished (this process's, or a crashed one's).
@@ -542,5 +619,49 @@ mod tests {
         assert!(!name.contains(".."));
         assert_eq!(snapshot_id(&name), Some(SnapshotId(42)));
         assert_eq!(snapshot_id("llama-gate-index.json.1.tmp"), None);
+    }
+
+    #[test]
+    fn namespaced_store_preserves_each_models_snapshots_across_swaps() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::open_namespaced(directory.path()).unwrap();
+
+        let (index_a, ids_a) = index_with(1);
+        let name_a = store.filename_for(Some("model-a|w1|b1"), ids_a[0]);
+        assert!(!name_a.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']));
+        let path_a = directory.path().join(&name_a);
+        std::fs::write(&path_a, b"state-a").unwrap();
+        store.persist("model-a|w1|b1", &index_a).unwrap();
+
+        // Switch to model-b: loading model-b must NOT delete model-a's snapshots!
+        let loaded_b_initial = store.load("model-b|w2|b2");
+        assert_eq!(loaded_b_initial.started_over, Some(StartOver::Missing));
+        assert!(
+            path_a.exists(),
+            "model-a snapshot must survive switch to model-b"
+        );
+
+        let (index_b, ids_b) = index_with(1);
+        let name_b = store.filename_for(Some("model-b|w2|b2"), ids_b[0]);
+        assert_ne!(name_a, name_b);
+        let path_b = directory.path().join(&name_b);
+        std::fs::write(&path_b, b"state-b").unwrap();
+        store.persist("model-b|w2|b2", &index_b).unwrap();
+
+        // Switch back to model-a: its index and snapshot file are completely intact!
+        let loaded_a = store.load("model-a|w1|b1");
+        assert_eq!(loaded_a.started_over, None);
+        assert_eq!(loaded_a.index.len(), 1);
+        assert!(loaded_a.index.get(ids_a[0]).is_some());
+        assert!(path_a.exists());
+        assert!(
+            path_b.exists(),
+            "model-b snapshot must survive switch back to model-a"
+        );
+
+        // Deleting model-a's snapshot leaves model-b's snapshot untouched.
+        store.delete_in(Some("model-a|w1|b1"), ids_a[0]);
+        assert!(!path_a.exists());
+        assert!(path_b.exists());
     }
 }

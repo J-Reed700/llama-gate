@@ -12,7 +12,7 @@ impl Scheduler {
     /// estimable.
     pub(super) fn head_shadow_ms(&self, head_demand: &Demand, now: Millis) -> Option<Millis> {
         let floor = head_demand
-            .prompt
+            .min_prompt()
             .saturating_add(head_demand.min_generation);
         let mut best: Option<Millis> = None;
         for backend in &self.backends {

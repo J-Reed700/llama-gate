@@ -53,26 +53,40 @@ pub(super) async fn dashboard_demo() -> Response {
         .into_response()
 }
 
+/// Splices `"switcher": <snapshot>` into a pre-serialized JSON object without
+/// deserializing or re-serializing the engine's status document.
+fn splice_switcher_status(raw: Bytes, snapshot: &crate::switcher::SwitcherStatus) -> Bytes {
+    let Ok(encoded) = serde_json::to_vec(snapshot) else {
+        return raw;
+    };
+    let trimmed = raw.trim_ascii_end();
+    if trimmed == b"{}" {
+        let mut out = BytesMut::with_capacity(encoded.len() + 14);
+        out.extend_from_slice(b"{\"switcher\":");
+        out.extend_from_slice(&encoded);
+        out.extend_from_slice(b"}");
+        return out.freeze();
+    }
+    if trimmed.starts_with(b"{") && trimmed.ends_with(b"}") {
+        let prefix = &trimmed[..trimmed.len() - 1];
+        let mut out = BytesMut::with_capacity(prefix.len() + encoded.len() + 14);
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(b",\"switcher\":");
+        out.extend_from_slice(&encoded);
+        out.extend_from_slice(b"}");
+        return out.freeze();
+    }
+    raw
+}
+
 pub(super) async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(denied) = not_admin(&state, &headers) {
         return denied;
     }
+    let raw = state.handle.status();
     let body = match state.switcher() {
-        Some(switcher) => {
-            let raw = state.handle.status();
-            match serde_json::from_slice::<Value>(&raw) {
-                Ok(mut document) => {
-                    if let Some(object) = document.as_object_mut()
-                        && let Ok(snapshot) = serde_json::to_value(switcher.status_snapshot())
-                    {
-                        object.insert("switcher".into(), snapshot);
-                    }
-                    serde_json::to_vec(&document).map_or(raw, Bytes::from)
-                }
-                Err(_) => raw,
-            }
-        }
-        None => state.handle.status(),
+        Some(switcher) => splice_switcher_status(raw, &switcher.status_snapshot()),
+        None => raw,
     };
     (
         [
@@ -219,17 +233,24 @@ pub async fn apply_reload(state: &AppState) -> Result<Vec<String>, ReloadError> 
     } else {
         match &config.switcher {
             Some(switcher_config) => {
-                let built = Switcher::new(switcher_config.clone()).map_err(|error| {
+                let transport = HttpTransport::new(switcher_config).map_err(|error| {
                     ReloadError::Config(crate::config::ConfigError::Invalid(vec![format!(
                         "switcher: {error}"
                     )]))
                 })?;
+                let built = Switcher::with_runtime(
+                    switcher_config.clone(),
+                    Arc::new(transport),
+                    &state.switcher_state,
+                    Some(state.backend_sync.clone()),
+                );
                 Some(Arc::new(built))
             }
             None => None,
         }
     };
     state.handle.reconfigure(config.clone()).await?;
+    state.config_tx.send_replace(config.clone());
     state.replace(Live {
         config,
         identify,
@@ -285,12 +306,7 @@ pub(super) async fn switch_model(
         );
     };
     match switcher.ensure_model(requested, true).await {
-        Ok(outcome) => {
-            if outcome.switched() {
-                wait_for_backend_ready(&state, None, SWITCH_READY_TIMEOUT).await;
-            }
-            axum::Json(outcome).into_response()
-        }
+        Ok(outcome) => axum::Json(outcome).into_response(),
         Err(problem) => switch_error_response(problem),
     }
 }
@@ -345,6 +361,7 @@ pub(super) async fn models(
                 owns_key,
                 request_id: &request_id,
             },
+            None,
         )
         .await;
     }
@@ -397,7 +414,7 @@ pub(super) async fn models(
             .collect()
     };
     if let Some(switcher) = &switcher {
-        merge_switcher_models(&mut data, switcher);
+        merge_switcher_models(&mut data, switcher, state.config().kv.capacity);
     }
     with_request_id(
         axum::Json(json!({"object": "list", "data": data})).into_response(),
@@ -405,24 +422,34 @@ pub(super) async fn models(
     )
 }
 
-fn merge_switcher_models(data: &mut Vec<Value>, switcher: &Switcher) {
+fn model_entry_json(id: &str, capacity: u64) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "llama-gate",
+    });
+    if capacity > 0 {
+        obj["context_length"] = json!(capacity);
+        obj["meta"] = json!({ "n_ctx": capacity });
+    }
+    obj
+}
+
+fn merge_switcher_models(data: &mut Vec<Value>, switcher: &Switcher, default_capacity: u64) {
     let existing: Vec<String> = data
         .iter()
         .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for id in switcher.advertised_models() {
+    for entry in switcher.models() {
         if existing
             .iter()
-            .any(|present| present.eq_ignore_ascii_case(id))
+            .any(|present| present.eq_ignore_ascii_case(&entry.id))
         {
             continue;
         }
-        data.push(json!({
-            "id": id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "llama-gate",
-        }));
+        let capacity = entry.capacity.unwrap_or(default_capacity);
+        data.push(model_entry_json(&entry.id, capacity));
     }
 }
 
@@ -437,23 +464,20 @@ pub(super) async fn model_info(
     if let Some(denied) = not_caller(&state, peer, &headers) {
         return with_request_id(denied, &request_id);
     }
-    let resolved_name = state
+    let default_capacity = state.config().kv.capacity;
+    let resolved = state
         .models
         .find(&model)
-        .map(|id| state.models.name(id))
+        .map(|id| (state.models.name(id), default_capacity))
         .or_else(|| {
-            state
-                .switcher()
-                .and_then(|switcher| switcher.resolve(&model).map(|entry| entry.id.clone()))
+            state.switcher().and_then(|switcher| {
+                switcher
+                    .resolve(&model)
+                    .map(|entry| (entry.id.clone(), entry.capacity.unwrap_or(default_capacity)))
+            })
         });
-    let response = match resolved_name {
-        Some(name) => axum::Json(json!({
-            "id": name,
-            "object": "model",
-            "created": 0,
-            "owned_by": "llama-gate",
-        }))
-        .into_response(),
+    let response = match resolved {
+        Some((name, capacity)) => axum::Json(model_entry_json(&name, capacity)).into_response(),
         None => error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -461,4 +485,51 @@ pub(super) async fn model_info(
         ),
     };
     with_request_id(response, &request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::switcher::SwitcherStatus;
+
+    #[test]
+    fn splice_switcher_status_handles_empty_and_populated_json_without_deserializing() {
+        let snapshot = SwitcherStatus {
+            active_model: Some("model-alpha".into()),
+            switching_to: None,
+            in_flight: 2,
+            models: vec!["model-alpha".into(), "model-beta".into()],
+        };
+
+        let from_empty = splice_switcher_status(Bytes::from_static(b"{}"), &snapshot);
+        let parsed_empty: Value = serde_json::from_slice(&from_empty).unwrap();
+        assert_eq!(parsed_empty["switcher"]["active_model"], "model-alpha");
+        assert_eq!(parsed_empty["switcher"]["in_flight"], 2);
+
+        let from_doc = splice_switcher_status(
+            Bytes::from_static(b"{\"ready\":true,\"mode\":\"enforce\"}"),
+            &snapshot,
+        );
+        let parsed_doc: Value = serde_json::from_slice(&from_doc).unwrap();
+        assert_eq!(parsed_doc["ready"], true);
+        assert_eq!(parsed_doc["mode"], "enforce");
+        assert_eq!(parsed_doc["switcher"]["active_model"], "model-alpha");
+        assert_eq!(
+            parsed_doc["switcher"]["models"],
+            json!(["model-alpha", "model-beta"])
+        );
+    }
+
+    #[test]
+    fn model_entry_json_advertises_context_capacity_when_nonzero() {
+        let with_ctx = model_entry_json("muse-glimmer", 262_144);
+        assert_eq!(with_ctx["id"], "muse-glimmer");
+        assert_eq!(with_ctx["context_length"], 262_144);
+        assert_eq!(with_ctx["meta"]["n_ctx"], 262_144);
+
+        let without_ctx = model_entry_json("unknown-ctx", 0);
+        assert_eq!(without_ctx["id"], "unknown-ctx");
+        assert!(without_ctx.get("context_length").is_none());
+        assert!(without_ctx.get("meta").is_none());
+    }
 }

@@ -13,7 +13,8 @@
 //! - [`view`]: the status document and gauges.
 //! - [`reload`]: applying a reloaded configuration.
 use crate::config::{
-    BackendConfig, Config, LayoutKind, MIN_QUEUE_TICK_MS, QueueOrderKind, VictimKind,
+    BackendConfig, Config, EvictionMode, LayoutKind, MIN_QUEUE_TICK_MS, QueueOrderKind,
+    SwitcherModel, VictimKind,
 };
 use crate::control::Control;
 use crate::metrics::{Metrics, Timing, labels};
@@ -48,7 +49,7 @@ mod watcher;
 
 pub use reload::{ReloadError, restart_notes, scheduler_config};
 pub(crate) use report::{rejection_reason, rejection_status};
-pub use watcher::{Watcher, namespace};
+pub use watcher::{ProbeRequest, Watcher, WatcherSync, namespace};
 
 /// The answer to a waiting request.
 #[derive(Debug)]
@@ -122,6 +123,11 @@ pub struct Ready {
     pub restarted: bool,
     /// The snapshot index, loaded when the model identity changed.
     pub loaded: Option<Loaded>,
+    /// Canonical switcher model ID active on this backend, if known.
+    pub active_model: Option<String>,
+    /// Optional generation barrier acknowledged once `Engine` finishes applying
+    /// this `Ready` transition to `Scheduler`.
+    pub ack: Option<oneshot::Sender<()>>,
 }
 
 enum Message {
@@ -358,6 +364,12 @@ struct BackendState {
     persister: Option<Persister>,
     /// The model identity prefixes and snapshots are scoped to.
     namespace: Option<String>,
+    /// Canonical switcher model ID last applied on this backend.
+    active_model: Option<String>,
+    /// Effective KV layout kind currently applied on this backend.
+    active_layout: LayoutKind,
+    /// Monotonic generation incremented on every `Upstream::Ready` applied.
+    generation: u64,
     info: Option<ServerInfo>,
     capabilities: Capabilities,
     known: bool,
@@ -459,19 +471,25 @@ impl Engine {
         let scheduler = Scheduler::new(scheduler_config(&config), order, victims);
         let backends = links
             .into_iter()
-            .map(|(link, backend, store)| BackendState {
-                persister: store
-                    .clone()
-                    .map(|store| Persister::spawn(store, link.name.clone())),
-                store,
-                link,
-                config: backend,
-                namespace: None,
-                info: None,
-                capabilities: Capabilities::default(),
-                known: false,
-                up: false,
-                warned_cleared_behind: false,
+            .map(|(link, backend, store)| {
+                let active_layout = backend.layout.unwrap_or(config.kv.layout);
+                BackendState {
+                    persister: store
+                        .clone()
+                        .map(|store| Persister::spawn(store, link.name.clone())),
+                    store,
+                    link,
+                    config: backend,
+                    namespace: None,
+                    active_model: None,
+                    active_layout,
+                    generation: 0,
+                    info: None,
+                    capabilities: Capabilities::default(),
+                    known: false,
+                    up: false,
+                    warned_cleared_behind: false,
+                }
             })
             .collect();
         let engine = Self {
@@ -747,23 +765,50 @@ impl Engine {
                     slots,
                     restarted,
                     loaded,
+                    active_model,
+                    ack,
                 } = *ready;
                 let config = self.config.clone();
+                let model_override = config.switcher.as_ref().and_then(|switcher| {
+                    switcher.resolve_for_backend(
+                        active_model.as_deref(),
+                        info.model.as_deref(),
+                        info.alias.as_deref(),
+                    )
+                });
+                let previous_shape = self.scheduler.shape(backend);
                 let state = &mut self.backends[index];
                 let namespace = namespace(&info);
-                let layout = layout(&config, &state.config, &info);
-                let swap = state.store.is_some();
+                let (layout_kind, layout) = layout(&config, &state.config, model_override, &info);
+                let eviction_mode = model_override
+                    .and_then(|entry| entry.eviction_mode)
+                    .unwrap_or(config.eviction.mode);
+                let swap = eviction_mode == EvictionMode::Swap && state.store.is_some();
+                let partial_override = model_override.and_then(|entry| entry.partial_reuse);
                 let first = !state.known;
                 let new_model = state.namespace.as_deref() != Some(namespace.as_str());
-                let reshaped = state.info.as_ref() != Some(&info);
+                let model = state.link.model;
+                let shape = Shape {
+                    model,
+                    layout,
+                    slots: info.slots,
+                    swap,
+                };
+                let reshaped = state.info.as_ref() != Some(&info)
+                    || state.active_model != active_model
+                    || previous_shape.is_some_and(|prev| prev != shape);
                 if let Some(loaded) = &loaded {
                     describe_loaded(&name, loaded);
                 }
-                let snapshots = (first || new_model)
-                    .then(|| loaded.map(|loaded| loaded.index).unwrap_or_default());
+                let snapshots = if swap {
+                    (first || new_model || restarted)
+                        .then(|| loaded.map(|loaded| loaded.index).unwrap_or_default())
+                } else {
+                    (first || new_model || restarted || reshaped)
+                        .then(gate_core::SnapshotIndex::default)
+                };
                 let reset = !first && (restarted || reshaped);
                 let was_up = state.up;
-                let model = state.link.model;
                 let mut aliases = Vec::new();
                 for reported in [info.model.as_deref(), info.alias.as_deref()]
                     .into_iter()
@@ -771,12 +816,6 @@ impl Engine {
                 {
                     aliases.extend(reported_names(reported));
                 }
-                let shape = Shape {
-                    model,
-                    layout,
-                    slots: info.slots,
-                    swap,
-                };
                 if first || !was_up || reset {
                     info!(
                         backend = name,
@@ -784,11 +823,15 @@ impl Engine {
                         slots = info.slots,
                         ?layout,
                         swap,
+                        active_model = ?active_model,
                         model = ?info.model,
                         "server ready"
                     );
                 }
                 state.namespace = Some(namespace);
+                state.active_model = active_model;
+                state.active_layout = layout_kind;
+                state.generation = state.generation.wrapping_add(1);
                 state.info = Some(info);
                 state.capabilities = capabilities;
                 state.known = true;
@@ -807,6 +850,7 @@ impl Engine {
                 }
                 let label = if reset { "restarted" } else { "up" };
                 self.emit(json!({"type": "backend", "backend": name, "state": label}));
+                self.scheduler.set_partial_reuse(backend, partial_override);
                 self.feed(Event::BackendUp {
                     backend,
                     shape,
@@ -816,6 +860,12 @@ impl Engine {
                 });
                 if first || reset {
                     self.observe(backend, &slots);
+                }
+                // Republish status promptly so callers inspecting `/gate/status`
+                // immediately after a switch see the new layout and capacity.
+                self.status_at = None;
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
         }
@@ -931,17 +981,33 @@ impl Engine {
     }
 }
 
-fn layout(config: &Config, backend: &BackendConfig, info: &ServerInfo) -> Layout {
-    let capacity = backend.capacity.unwrap_or(config.kv.capacity);
+fn layout(
+    config: &Config,
+    backend: &BackendConfig,
+    model_override: Option<&SwitcherModel>,
+    info: &ServerInfo,
+) -> (LayoutKind, Layout) {
+    let capacity = model_override
+        .and_then(|entry| entry.capacity)
+        .or(backend.capacity)
+        .unwrap_or(config.kv.capacity);
     let capacity = if capacity > 0 {
         capacity
     } else {
         info.slot_context
     };
-    let margin = backend.margin.unwrap_or(config.kv.margin);
+    let margin = model_override
+        .and_then(|entry| entry.margin)
+        .or(backend.margin)
+        .unwrap_or(config.kv.margin);
     let usable = capacity.saturating_sub(margin).max(1);
-    match backend.layout.unwrap_or(config.kv.layout) {
+    let kind = model_override
+        .and_then(|entry| entry.layout)
+        .or(backend.layout)
+        .unwrap_or(config.kv.layout);
+    let layout = match kind {
         LayoutKind::Unified => Layout::Unified { capacity: usable },
         LayoutKind::Split => Layout::Split { per_slot: usable },
-    }
+    };
+    (kind, layout)
 }

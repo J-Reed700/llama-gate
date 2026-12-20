@@ -73,7 +73,12 @@ pub(super) async fn generate(request: GenerateRequest) -> Response {
     let (generation, min_generation) =
         resolve_generation(&request.config, &class_name, &measurement);
     let measured_label = measured_label(&measurement);
-    let model_name = request.state.models.name(request.model);
+    let model_name = request
+        .model_lease
+        .as_ref()
+        .and_then(ModelLease::model)
+        .map(str::to_owned)
+        .unwrap_or_else(|| request.state.models.name(request.model));
     let measured_req = MeasuredRequest {
         measurement,
         measured,
@@ -86,7 +91,7 @@ pub(super) async fn generate(request: GenerateRequest) -> Response {
     };
 
     if request.config.server.mode == Mode::Observe {
-        return observe_passthrough(&request, &link, &measured_req).await;
+        return observe_passthrough(request, &link, &measured_req).await;
     }
 
     let (session, grant) = build_session(request, measured_req);
@@ -125,7 +130,7 @@ fn resolve_generation(
 }
 
 async fn observe_passthrough(
-    request: &GenerateRequest,
+    request: GenerateRequest,
     link: &BackendLink,
     measured: &MeasuredRequest,
 ) -> Response {
@@ -153,6 +158,7 @@ async fn observe_passthrough(
             owns_key: request.owns_key,
             request_id: &request.request_id,
         },
+        request.model_lease,
     )
     .await
 }
@@ -563,22 +569,32 @@ impl Session {
                     slot,
                     generation,
                     exclusive,
-                }) => match self.attempt(slot, generation, exclusive).await {
-                    Attempt::Response(response) => current = Some(response),
-                    Attempt::Paused(next) => {
-                        self.report.preempted += 1;
-                        grant = Some(next);
+                }) => {
+                    let attempt = tokio::select! {
+                        biased;
+                        () = sender.closed() => {
+                            self.close("cancelled", 499, None);
+                            return;
+                        }
+                        outcome = self.attempt(slot, generation, exclusive) => outcome,
+                    };
+                    match attempt {
+                        Attempt::Response(response) => current = Some(response),
+                        Attempt::Paused(next) => {
+                            self.report.preempted += 1;
+                            grant = Some(next);
+                        }
+                        Attempt::Bounced(next) => {
+                            self.report.bounced += 1;
+                            grant = Some(next);
+                        }
+                        Attempt::Failed(message) => {
+                            self.send_error(&sender, "server_error", &message).await;
+                            self.close("error", 502, None);
+                            return;
+                        }
                     }
-                    Attempt::Bounced(next) => {
-                        self.report.bounced += 1;
-                        grant = Some(next);
-                    }
-                    Attempt::Failed(message) => {
-                        self.send_error(&sender, "server_error", &message).await;
-                        self.close("error", 502, None);
-                        return;
-                    }
-                },
+                }
                 Ok(Grant::Refused(rejection)) => {
                     let (status, kind, message) = describe(&rejection);
                     self.send_error(&sender, kind, &message).await;
@@ -609,23 +625,39 @@ impl Session {
         // progress and opening events before the first token leave
         // the request pausable.
         let mut reader = Reader::new(self.dialect.wire()).strip_usage_only(self.strip_usage);
+        enum Step {
+            Closed,
+            Paused,
+            Chunk(Option<Result<Bytes, reqwest::Error>>),
+        }
         loop {
             let step = if self.control.started() {
-                Some(stream.next().await)
+                tokio::select! {
+                    biased;
+                    () = sender.closed() => Step::Closed,
+                    chunk = stream.next() => Step::Chunk(chunk),
+                }
             } else {
                 let control = self.control.clone();
                 tokio::select! {
                     biased;
-                    _ = control.paused() => None,
-                    chunk = stream.next() => Some(chunk),
+                    () = sender.closed() => Step::Closed,
+                    _ = control.paused() => Step::Paused,
+                    chunk = stream.next() => Step::Chunk(chunk),
                 }
             };
             match step {
-                None => {
+                Step::Closed => {
+                    // The client disconnected during prefill or between tokens:
+                    // drop the upstream stream and release the model lease now.
+                    self.close("cancelled", 499, None);
+                    return PumpAttempt::Finished;
+                }
+                Step::Paused => {
                     self.report.preempted += 1;
                     return PumpAttempt::Paused(self.control.take_regrant());
                 }
-                Some(Some(Ok(chunk))) => {
+                Step::Chunk(Some(Ok(chunk))) => {
                     for piece in reader.read(&chunk) {
                         if self.first_output.is_none() && piece.kind == Kind::Output {
                             if !self.control.begin() {
@@ -645,13 +677,13 @@ impl Session {
                         }
                     }
                 }
-                Some(Some(Err(error))) => {
+                Step::Chunk(Some(Err(error))) => {
                     self.send_error(sender, "server_error", &error.to_string())
                         .await;
                     self.close("error", 502, None);
                     return PumpAttempt::Finished;
                 }
-                Some(None) => {
+                Step::Chunk(None) => {
                     if let Some(rest) = reader.finish() {
                         let _ = sender.send(Ok(rest)).await;
                     }
@@ -676,7 +708,14 @@ impl Session {
         response: reqwest::Response,
     ) {
         let status = response.status().as_u16();
-        let text = response.text().await.unwrap_or_default();
+        let text = tokio::select! {
+            biased;
+            () = sender.closed() => {
+                self.close("cancelled", 499, None);
+                return;
+            }
+            body = response.text() => body.unwrap_or_default(),
+        };
         let message = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|value| {
@@ -701,6 +740,11 @@ impl Session {
         ping.tick().await;
         loop {
             tokio::select! {
+                biased;
+                () = sender.closed() => {
+                    self.close("cancelled", 499, None);
+                    return None;
+                }
                 granted = &mut receiver => return Some(granted),
                 _ = ping.tick() => {
                     if sender.send(Ok(Bytes::from_static(b": queued\n\n"))).await.is_err() {
