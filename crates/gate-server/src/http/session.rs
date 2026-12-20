@@ -831,19 +831,6 @@ impl Session {
     }
 }
 
-fn mirror_headers(response: &reqwest::Response, request_id: &str) -> axum::http::response::Builder {
-    let mut builder = Response::builder().status(response.status().as_u16());
-    for (name, value) in response.headers() {
-        if !is_hop_by_hop(name.as_str()) && *name != REQUEST_ID_HEADER {
-            builder = builder.header(name.as_str(), value.as_bytes());
-        }
-    }
-    if let Ok(value) = HeaderValue::from_str(request_id) {
-        builder = builder.header(REQUEST_ID_HEADER, value);
-    }
-    builder
-}
-
 pub(super) fn channel_body(receiver: mpsc::Receiver<Result<Bytes, std::io::Error>>) -> Body {
     Body::from_stream(futures_util::stream::unfold(
         receiver,
@@ -870,8 +857,7 @@ where
         let polled = self.inner.poll_next_unpin(context);
         match &polled {
             Poll::Ready(Some(Ok(chunk))) => {
-                let chunk = chunk.clone();
-                self.reader.read(&chunk);
+                self.reader.read(chunk);
             }
             Poll::Ready(None) => {
                 let usage = self.reader.usage();

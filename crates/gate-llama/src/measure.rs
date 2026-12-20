@@ -263,7 +263,7 @@ impl Measurer {
         match prompt {
             Prompt::Text(text) => Some(text.len()),
             Prompt::Tokens(tokens) => Some(tokens.len() * 2),
-            Prompt::Chat(chat) => Some(text_only(chat).to_string().len()),
+            Prompt::Chat(chat) => Some(serialized_byte_len(&text_only(chat))),
             Prompt::Many(items) => items.iter().map(Self::size_of).sum(),
             Prompt::Unknown => None,
         }
@@ -286,6 +286,25 @@ impl Measurer {
         let ratio = self.config.bytes_per_token.max(6.0);
         (size as f64 / ratio).ceil() as Tokens
     }
+}
+
+/// Counts the serialized JSON byte length of `value` without allocating an
+/// intermediate string.
+fn serialized_byte_len(value: &Value) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 /// The chat with media parts removed, so rendering the template or estimating
@@ -491,5 +510,49 @@ mod tests {
             .measure(&OpenAiChat, &openai_chat, blob.len() + 200)
             .await;
         assert!(zero_m.prompt < 200, "got {}", zero_m.prompt);
+    }
+
+    #[test]
+    fn serialized_byte_len_matches_serde_json_to_string_across_types() {
+        let cases = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-42),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            json!(0.0),
+            json!(-12.345),
+            json!(1.0e20),
+            json!(""),
+            json!("plain ascii"),
+            json!("quotes \" and backslashes \\ and controls \n\r\t\u{0000}\u{001f}"),
+            json!("Unicode: 日本語 🚀 café — naïve"),
+            json!([]),
+            json!({}),
+            json!([null, true, false, 1, -2.5, "x\"y", [], {}]),
+            json!({
+                "model": "org/model:Q4_K_M",
+                "messages": [
+                    {"role": "system", "content": "Line 1\nLine \"2\" \\ 日本語"},
+                    {"role": "user", "content": [{"type": "text", "text": "🚀\t\u{0008}done"}]}
+                ],
+                "temperature": 0.7,
+                "max_tokens": 512,
+                "stream": false,
+                "stop": null,
+                "nested": {"empty_arr": [], "empty_obj": {}, "flags": [true, false, null]}
+            }),
+        ];
+
+        for value in cases {
+            let expected = serde_json::to_string(&value).unwrap().len();
+            assert_eq!(
+                serialized_byte_len(&value),
+                expected,
+                "mismatch for {value}"
+            );
+        }
     }
 }

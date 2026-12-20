@@ -758,116 +758,118 @@ impl Engine {
                     now,
                 });
             }
-            Upstream::Ready(ready) => {
-                let Ready {
-                    info,
-                    capabilities,
-                    slots,
-                    restarted,
-                    loaded,
-                    active_model,
-                    ack,
-                } = *ready;
-                let config = self.config.clone();
-                let model_override = config.switcher.as_ref().and_then(|switcher| {
-                    switcher.resolve_for_backend(
-                        active_model.as_deref(),
-                        info.model.as_deref(),
-                        info.alias.as_deref(),
-                    )
-                });
-                let previous_shape = self.scheduler.shape(backend);
-                let state = &mut self.backends[index];
-                let namespace = namespace(&info);
-                let (layout_kind, layout) = layout(&config, &state.config, model_override, &info);
-                let eviction_mode = model_override
-                    .and_then(|entry| entry.eviction_mode)
-                    .unwrap_or(config.eviction.mode);
-                let swap = eviction_mode == EvictionMode::Swap && state.store.is_some();
-                let partial_override = model_override.and_then(|entry| entry.partial_reuse);
-                let first = !state.known;
-                let new_model = state.namespace.as_deref() != Some(namespace.as_str());
-                let model = state.link.model;
-                let shape = Shape {
-                    model,
-                    layout,
-                    slots: info.slots,
-                    swap,
-                };
-                let reshaped = state.info.as_ref() != Some(&info)
-                    || state.active_model != active_model
-                    || previous_shape.is_some_and(|prev| prev != shape);
-                if let Some(loaded) = &loaded {
-                    describe_loaded(&name, loaded);
-                }
-                let snapshots = if swap {
-                    (first || new_model || restarted)
-                        .then(|| loaded.map(|loaded| loaded.index).unwrap_or_default())
-                } else {
-                    (first || new_model || restarted || reshaped)
-                        .then(gate_core::SnapshotIndex::default)
-                };
-                let reset = !first && (restarted || reshaped);
-                let was_up = state.up;
-                let mut aliases = Vec::new();
-                for reported in [info.model.as_deref(), info.alias.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    aliases.extend(reported_names(reported));
-                }
-                if first || !was_up || reset {
-                    info!(
-                        backend = name,
-                        url = state.link.server.base(),
-                        slots = info.slots,
-                        ?layout,
-                        swap,
-                        active_model = ?active_model,
-                        model = ?info.model,
-                        "server ready"
-                    );
-                }
-                state.namespace = Some(namespace);
-                state.active_model = active_model;
-                state.active_layout = layout_kind;
-                state.generation = state.generation.wrapping_add(1);
-                state.info = Some(info);
-                state.capabilities = capabilities;
-                state.known = true;
-                state.up = true;
-                self.models.register(&self.models.name(model), &aliases);
-                if reset {
-                    self.metrics.count(
-                        "llama_gate_upstream_resets_total",
-                        labels(&[("backend", &name)]),
-                        1,
-                    );
-                    info!(
-                        backend = name,
-                        "server restarted or reconfigured; its slot state starts over"
-                    );
-                }
-                let label = if reset { "restarted" } else { "up" };
-                self.emit(json!({"type": "backend", "backend": name, "state": label}));
-                self.scheduler.set_partial_reuse(backend, partial_override);
-                self.feed(Event::BackendUp {
-                    backend,
-                    shape,
-                    restarted: reset,
-                    snapshots,
-                    now,
-                });
-                if first || reset {
-                    self.observe(backend, &slots);
-                }
-                // Republish status promptly so callers inspecting `/gate/status`
-                // immediately after a switch see the new layout and capacity.
-                self.status_at = None;
-                if let Some(ack) = ack {
-                    let _ = ack.send(());
-                }
-            }
+            Upstream::Ready(ready) => self.handle_backend_ready(backend, &name, *ready, now),
+        }
+    }
+
+    fn handle_backend_ready(&mut self, backend: BackendId, name: &str, ready: Ready, now: Millis) {
+        let index = usize::from(backend.0);
+        let Ready {
+            info,
+            capabilities,
+            slots,
+            restarted,
+            loaded,
+            active_model,
+            ack,
+        } = ready;
+        let config = self.config.clone();
+        let model_override = config.switcher.as_ref().and_then(|switcher| {
+            switcher.resolve_for_backend(
+                active_model.as_deref(),
+                info.model.as_deref(),
+                info.alias.as_deref(),
+            )
+        });
+        let previous_shape = self.scheduler.shape(backend);
+        let state = &mut self.backends[index];
+        let namespace = namespace(&info);
+        let (layout_kind, layout) = layout(&config, &state.config, model_override, &info);
+        let eviction_mode = model_override
+            .and_then(|entry| entry.eviction_mode)
+            .unwrap_or(config.eviction.mode);
+        let swap = eviction_mode == EvictionMode::Swap && state.store.is_some();
+        let partial_override = model_override.and_then(|entry| entry.partial_reuse);
+        let first = !state.known;
+        let new_model = state.namespace.as_deref() != Some(namespace.as_str());
+        let model = state.link.model;
+        let shape = Shape {
+            model,
+            layout,
+            slots: info.slots,
+            swap,
+        };
+        let reshaped = state.info.as_ref() != Some(&info)
+            || state.active_model != active_model
+            || previous_shape.is_some_and(|prev| prev != shape);
+        if let Some(loaded) = &loaded {
+            describe_loaded(name, loaded);
+        }
+        let snapshots = if swap {
+            (first || new_model || restarted)
+                .then(|| loaded.map(|loaded| loaded.index).unwrap_or_default())
+        } else {
+            (first || new_model || restarted || reshaped).then(gate_core::SnapshotIndex::default)
+        };
+        let reset = !first && (restarted || reshaped);
+        let was_up = state.up;
+        let mut aliases = Vec::new();
+        for reported in [info.model.as_deref(), info.alias.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            aliases.extend(reported_names(reported));
+        }
+        if first || !was_up || reset {
+            info!(
+                backend = name,
+                url = state.link.server.base(),
+                slots = info.slots,
+                ?layout,
+                swap,
+                active_model = ?active_model,
+                model = ?info.model,
+                "server ready"
+            );
+        }
+        state.namespace = Some(namespace);
+        state.active_model = active_model;
+        state.active_layout = layout_kind;
+        state.generation = state.generation.wrapping_add(1);
+        state.info = Some(info);
+        state.capabilities = capabilities;
+        state.known = true;
+        state.up = true;
+        self.models.register(&self.models.name(model), &aliases);
+        if reset {
+            self.metrics.count(
+                "llama_gate_upstream_resets_total",
+                labels(&[("backend", name)]),
+                1,
+            );
+            info!(
+                backend = name,
+                "server restarted or reconfigured; its slot state starts over"
+            );
+        }
+        let label = if reset { "restarted" } else { "up" };
+        self.emit(json!({"type": "backend", "backend": name, "state": label}));
+        self.scheduler.set_partial_reuse(backend, partial_override);
+        self.feed(Event::BackendUp {
+            backend,
+            shape,
+            restarted: reset,
+            snapshots,
+            now,
+        });
+        if first || reset {
+            self.observe(backend, &slots);
+        }
+        // Republish status promptly so callers inspecting `/gate/status`
+        // immediately after a switch see the new layout and capacity.
+        self.status_at = None;
+        if let Some(ack) = ack {
+            let _ = ack.send(());
         }
     }
 

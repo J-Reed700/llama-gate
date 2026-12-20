@@ -12,9 +12,7 @@ use crate::config::{Config, Mode};
 use crate::control::Control;
 use crate::engine::{Arrival, BackendLink, Grant, Handle, Report};
 use crate::models::Models;
-use crate::switcher::{
-    BackendSync, HttpTransport, ModelLease, SwitchError, Switcher, SwitcherSharedState,
-};
+use crate::switcher::{BackendSync, ModelLease, SwitchError, Switcher, SwitcherSharedState};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
@@ -283,44 +281,28 @@ async fn proxy(
         // streams to finish before tearing down the engine.
         let (passthrough_lease, forward_bytes) = match &live.switcher {
             Some(switcher) => {
-                if mode == Mode::Bypass
-                    && body.is_object()
-                    && let Some(requested) = requested_model.as_deref()
-                    && switcher.resolve(requested).is_some()
+                let allow_switch = mode == Mode::Bypass && body.is_object();
+                match acquire_switcher_lease(
+                    &state,
+                    switcher,
+                    model,
+                    requested_model.as_deref(),
+                    &mut body,
+                    allow_switch,
+                )
+                .await
                 {
-                    match switcher.acquire(requested, false).await {
-                        Ok((outcome, lease)) => {
-                            let rewritten = rewrite_request_model(
-                                &state,
-                                model,
-                                switcher,
-                                &mut body,
-                                outcome.live_id,
-                            )
-                            .await;
-                            let out = if rewritten {
-                                Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
-                            } else {
-                                bytes
-                            };
-                            (Some(lease), out)
-                        }
-                        Err(problem) => {
-                            return with_request_id(switch_error_response(problem), &request_id);
-                        }
+                    Ok((lease, rewritten)) => {
+                        let out = if rewritten {
+                            Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+                        } else {
+                            bytes
+                        };
+                        (Some(lease), out)
                     }
-                } else {
-                    let lease = switcher.lease_current().await;
-                    let out = if mode == Mode::Bypass
-                        && body.is_object()
-                        && should_rewrite_untagged(&state, requested_model.as_deref())
-                        && rewrite_request_model(&state, model, switcher, &mut body, None).await
-                    {
-                        Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
-                    } else {
-                        bytes
-                    };
-                    (Some(lease), out)
+                    Err(problem) => {
+                        return with_request_id(switch_error_response(problem), &request_id);
+                    }
                 }
             }
             None => (None, bytes),
@@ -358,34 +340,23 @@ async fn proxy(
         );
     };
     let model_lease = match &live.switcher {
-        Some(switcher) => match requested_model.as_deref() {
-            Some(requested) if switcher.resolve(requested).is_some() => {
-                match switcher.acquire(requested, false).await {
-                    Ok((outcome, lease)) => {
-                        let _ = rewrite_request_model(
-                            &state,
-                            Some(model),
-                            switcher,
-                            &mut body,
-                            outcome.live_id,
-                        )
-                        .await;
-                        Some(lease)
-                    }
-                    Err(problem) => {
-                        return with_request_id(switch_error_response(problem), &request_id);
-                    }
+        Some(switcher) => {
+            match acquire_switcher_lease(
+                &state,
+                switcher,
+                Some(model),
+                requested_model.as_deref(),
+                &mut body,
+                true,
+            )
+            .await
+            {
+                Ok((lease, _)) => Some(lease),
+                Err(problem) => {
+                    return with_request_id(switch_error_response(problem), &request_id);
                 }
             }
-            _ => {
-                let lease = switcher.lease_current().await;
-                if should_rewrite_untagged(&state, requested_model.as_deref()) {
-                    let _ =
-                        rewrite_request_model(&state, Some(model), switcher, &mut body, None).await;
-                }
-                Some(lease)
-            }
-        },
+        }
         None => None,
     };
     // From here the parsed body is all the request needs.
@@ -492,7 +463,32 @@ fn is_slot_action(method: &Method, path: &str) -> bool {
 
 /// Request timeout for querying `/v1/models` on the backend while holding a
 /// [`ModelLease`], so a wedged backend never stalls model switches indefinitely.
-const LIVE_MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const LIVE_MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn acquire_switcher_lease(
+    state: &AppState,
+    switcher: &Switcher,
+    model: Option<ModelId>,
+    requested_model: Option<&str>,
+    body: &mut Value,
+    allow_switch_and_rewrite: bool,
+) -> Result<(ModelLease, bool), SwitchError> {
+    if allow_switch_and_rewrite
+        && let Some(requested) = requested_model
+        && switcher.resolve(requested).is_some()
+    {
+        let (outcome, lease) = switcher.acquire(requested, false).await?;
+        let rewritten = rewrite_request_model(state, model, switcher, body, outcome.live_id).await;
+        return Ok((lease, rewritten));
+    }
+    let lease = switcher.lease_current().await;
+    let rewritten = if allow_switch_and_rewrite && should_rewrite_untagged(state, requested_model) {
+        rewrite_request_model(state, model, switcher, body, None).await
+    } else {
+        false
+    };
+    Ok((lease, rewritten))
+}
 
 fn should_rewrite_untagged(state: &AppState, requested_model: Option<&str>) -> bool {
     requested_model.is_none_or(|model| model.trim().is_empty()) || state.backends.len() == 1
@@ -523,10 +519,10 @@ async fn resolve_live_model_id(
     if let Some(id) = outcome_live_id.filter(|value| !value.is_empty()) {
         return Some(id);
     }
-    if let Some(id) = switcher.live_model_id() {
-        return Some(id);
-    }
-    let epoch = switcher.epoch();
+    let epoch = match switcher.live_model_id_or_epoch() {
+        Ok(id) => return Some(id),
+        Err(epoch) => epoch,
+    };
     let link = state.backend_for(model)?;
     let url = format!("{}/v1/models", link.server.base());
     let mut request = link
@@ -557,44 +553,6 @@ async fn resolve_live_model_id(
     }
     let _ = switcher.set_live_model_id_for_epoch(epoch, id.clone());
     Some(id)
-}
-
-pub(super) fn switch_error_response(problem: SwitchError) -> Response {
-    match problem {
-        SwitchError::UnknownModel(_) => error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            problem.to_string(),
-        ),
-        SwitchError::Cooldown { remaining, .. } => {
-            let mut response = error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                problem.to_string(),
-            );
-            let retry_after = remaining.as_secs().max(1).to_string();
-            if let Ok(value) = HeaderValue::from_str(&retry_after) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-            response
-        }
-        SwitchError::Busy { .. } => {
-            let mut response = error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_error",
-                problem.to_string(),
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-            response
-        }
-        SwitchError::Transport(_) | SwitchError::Remote { .. } | SwitchError::Protocol(_) => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            problem.to_string(),
-        ),
-    }
 }
 
 #[cfg(test)]

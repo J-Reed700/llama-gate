@@ -38,7 +38,7 @@ use crate::engine::{BackendLink, Engine, Handle, Policies, ProbeRequest, Watcher
 use crate::http::AppState;
 use crate::models::Models;
 use crate::snapshots::SnapshotStore;
-use crate::switcher::{BackendSync, HttpTransport, Switcher, SwitcherSharedState};
+use crate::switcher::{BackendSync, Switcher, SwitcherSharedState};
 use gate_core::{BackendId, EvictionOrder, QueueOrder};
 use gate_llama::{
     Capabilities, Dialects, Health, Measurer, MeasurerConfig, Server, Timeouts, TokenCache,
@@ -170,31 +170,30 @@ impl Gate {
             .switcher
             .clone()
             .map(|switcher_cfg| {
-                let transport = HttpTransport::new(&switcher_cfg)?;
-                Ok::<_, reqwest::Error>(Arc::new(Switcher::with_runtime(
+                Switcher::from_config_with_runtime(
                     switcher_cfg,
-                    Arc::new(transport),
                     &switcher_state,
                     Some(backend_sync.clone()),
-                )))
+                )
+                .map(Arc::new)
             })
             .transpose()
             .map_err(|error| invalid_input(format!("switcher: {error}")))?;
         let (config_tx, config_rx) = watch::channel(config.clone());
         let engine = tokio::spawn(engine.run());
-        let state = build_app_state(
-            config.clone(),
+        let state = build_app_state(AppStateSpec {
+            config: config.clone(),
             config_tx,
             switcher,
-            switcher_state.clone(),
+            switcher_state: switcher_state.clone(),
             backend_sync,
-            handle.clone(),
+            handle: handle.clone(),
             backends,
             models,
             dialects,
             identify,
             source,
-        );
+        });
         spawn_background_tasks(
             &config,
             &state,
@@ -290,8 +289,7 @@ fn build_backends(config: &Config, models: &Models) -> std::io::Result<WiredBack
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_app_state(
+struct AppStateSpec {
     config: Arc<Config>,
     config_tx: watch::Sender<Arc<Config>>,
     switcher: Option<Arc<Switcher>>,
@@ -303,7 +301,22 @@ fn build_app_state(
     dialects: Dialects,
     identify: Option<Arc<dyn Identify>>,
     source: Option<PathBuf>,
-) -> Arc<AppState> {
+}
+
+fn build_app_state(spec: AppStateSpec) -> Arc<AppState> {
+    let AppStateSpec {
+        config,
+        config_tx,
+        switcher,
+        switcher_state,
+        backend_sync,
+        handle,
+        backends,
+        models,
+        dialects,
+        identify,
+        source,
+    } = spec;
     let names = Arc::new(Mutex::new(Names::default()));
     let custom_identify = identify.is_some();
     let identify: Arc<dyn Identify> = match identify {

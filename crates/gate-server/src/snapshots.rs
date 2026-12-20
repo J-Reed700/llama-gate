@@ -166,20 +166,19 @@ impl SnapshotStore {
     /// The file name the server is asked to use for a snapshot in single-model
     /// mode. Only characters llama.cpp's filename validation accepts.
     pub fn filename(id: SnapshotId) -> String {
-        format!("{PREFIX}{:016}{SUFFIX}", id.0)
+        filename_with_prefix(PREFIX, id)
     }
 
     /// The file name the server is asked to use for a snapshot under
     /// `namespace`. In namespaced mode, includes the namespace tag so two
     /// models sharing `--slot-save-path` never collide or wipe each other.
     pub fn filename_for(&self, namespace: Option<&str>, id: SnapshotId) -> String {
-        if self.inner.namespaced
-            && let Some(ns) = namespace
-        {
-            let tag = Self::namespace_tag(ns);
-            return format!("{PREFIX}{tag}-{:016}{SUFFIX}", id.0);
+        match namespace {
+            Some(ns) if self.inner.namespaced => {
+                filename_with_prefix(&self.snapshot_prefix(ns), id)
+            }
+            _ => Self::filename(id),
         }
-        Self::filename(id)
     }
 
     fn index_directory(&self, namespace: &str) -> PathBuf {
@@ -244,30 +243,29 @@ impl SnapshotStore {
         let listed: BTreeSet<String> = loaded
             .index
             .iter()
-            .map(|meta| self.filename_for(Some(namespace), meta.id))
+            .map(|meta| filename_with_prefix(&prefix, meta.id))
             .collect();
         let mut present = BTreeSet::new();
         for (name, path, size) in gate_files_with_prefix(slot_dir, &prefix) {
-            if is_temporary(&name)
-                || (snapshot_id_with_prefix(&name, &prefix).is_some() && !listed.contains(&name))
-            {
+            let id = snapshot_id_with_prefix(&name, &prefix);
+            if is_temporary(&name) || (id.is_some() && !listed.contains(&name)) {
                 if remove(&path) {
-                    if snapshot_id_with_prefix(&name, &prefix).is_some() {
+                    if id.is_some() {
                         loaded.removed += 1;
                         loaded.removed_bytes += size;
                     }
-                } else if let Some(id) = snapshot_id_with_prefix(&name, &prefix) {
+                } else if let Some(id) = id {
                     // Still there: never hand out its id again.
                     loaded.index.skip_past(id);
                 }
-            } else if snapshot_id_with_prefix(&name, &prefix).is_some() {
+            } else if id.is_some() {
                 present.insert(name);
             }
         }
         let missing: Vec<SnapshotId> = loaded
             .index
             .iter()
-            .filter(|meta| !present.contains(&self.filename_for(Some(namespace), meta.id)))
+            .filter(|meta| !present.contains(&filename_with_prefix(&prefix, meta.id)))
             .map(|meta| meta.id)
             .collect();
         loaded.dropped = missing.len();
@@ -418,6 +416,10 @@ fn gate_files_with_prefix(directory: &Path, prefix: &str) -> Vec<(String, PathBu
             })
         })
         .collect()
+}
+
+fn filename_with_prefix(prefix: &str, id: SnapshotId) -> String {
+    format!("{prefix}{:016}{SUFFIX}", id.0)
 }
 
 fn snapshot_id_with_prefix(name: &str, prefix: &str) -> Option<SnapshotId> {

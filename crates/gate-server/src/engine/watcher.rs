@@ -78,242 +78,264 @@ pub struct Watcher {
     pub probe_rx: mpsc::UnboundedReceiver<ProbeRequest>,
 }
 
+#[derive(Default)]
+struct WatcherState {
+    /// The model identity whose snapshot index was last loaded. Loading reads
+    /// and reconciles the directory, so it happens here, off the engine.
+    indexed: Option<String>,
+    ready_before: bool,
+    last_info: Option<ServerInfo>,
+    last_active_model: Option<String>,
+    last_task: Option<i64>,
+    down_polls: u32,
+}
+
 impl Watcher {
     /// Watches one backend's health and shape, reporting readiness, outages,
     /// and restarts to the engine. A restart is recognized by the server's task
     /// ids going backwards or its shape changing, not by a single missed probe.
-    pub async fn run(self) {
-        let Self {
-            backend,
-            server,
-            handle,
-            interval,
-            health,
-            measurer,
-            incremental,
-            store,
-            config,
-            switcher_state,
-            mut probe_rx,
-        } = self;
-        // The model identity whose snapshot index was last loaded. Loading reads
-        // and reconciles the directory, so it happens here, off the engine.
-        let mut indexed: Option<String> = None;
-        let mut ready_before = false;
-        let mut last_info: Option<ServerInfo> = None;
-        let mut last_active_model: Option<String> = None;
-        let mut last_task: Option<i64> = None;
-        let mut down_polls = 0u32;
+    pub async fn run(mut self) {
+        let mut tracker = WatcherState::default();
         let mut pending_probe: Option<ProbeRequest> = None;
 
         loop {
-            let mut state = server.health().await;
-            if pending_probe.is_some() && state != Health::Ready {
-                // After an explicit switch, poll briskly until the newly started
-                // backend reports ready or the caller's sync timeout drops `reply`.
-                while state != Health::Ready {
-                    if pending_probe
-                        .as_ref()
-                        .is_some_and(|probe| probe.reply.is_closed())
-                    {
-                        pending_probe = None;
-                        break;
-                    }
-                    health.send_replace(state);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    state = server.health().await;
-                }
-            }
+            let mut state = self.poll_health(&mut pending_probe).await;
 
             if state == Health::Ready {
-                match server.info().await {
-                    Ok(mut info) => {
-                        let force_restart = pending_probe
-                            .as_ref()
-                            .is_some_and(|probe| probe.force_restart);
-                        // The weights come from a second, best-effort request: a
-                        // poll where it failed is not a different server, ONLY
-                        // when the server identity (model, alias, build) is
-                        // unchanged and we have not observed downtime or a swap.
-                        if info.weights.is_none()
-                            && down_polls == 0
-                            && !force_restart
-                            && let Some(last) = &last_info
-                            && last.model == info.model
-                            && last.alias == info.alias
-                            && last.build == info.build
-                        {
-                            info.weights = last.weights.clone();
-                        }
-                        let slots = server.slots().await.unwrap_or_default();
-                        let task = slots
-                            .iter()
-                            .filter_map(|view| view.task.filter(|task| *task >= 0))
-                            .max();
-                        // Task ids only grow during a server's life, and a slot
-                        // keeps its last one; after a restart every slot starts
-                        // over with none, even with the same flags and model.
-                        let went_backwards =
-                            matches!((last_task, task), (Some(before), Some(now)) if now < before);
-                        let forgot = last_task.is_some() && task.is_none() && !slots.is_empty();
-                        let blind_restart = (slots.is_empty() && down_polls >= 2) || forgot;
-                        let changed = last_info.as_ref() != Some(&info);
-
-                        let live_config = config.borrow().clone();
-                        // If a periodic poll (not a Switcher-driven probe) sees
-                        // the backend's model change externally, reconcile the
-                        // cached switcher identity so requests don't stay stale.
-                        if pending_probe.is_none()
-                            && ready_before
-                            && changed
-                            && let Some(switcher_cfg) = &live_config.switcher
-                        {
-                            let mut reported = Vec::new();
-                            for raw in [info.alias.as_deref(), info.model.as_deref()]
-                                .into_iter()
-                                .flatten()
-                            {
-                                reported.push(raw.to_owned());
-                                reported.extend(reported_names(raw));
-                            }
-                            let live_id = info.alias.clone().or_else(|| info.model.clone());
-                            switcher_state.reconcile_external(switcher_cfg, &reported, live_id);
-                        }
-
-                        let active_model = pending_probe
-                            .as_ref()
-                            .and_then(|probe| probe.active_model.clone())
-                            .or_else(|| switcher_state.active_model());
-                        let active_model_changed = active_model != last_active_model;
-
-                        let model_override = live_config.switcher.as_ref().and_then(|switcher| {
-                            switcher.resolve_for_backend(
-                                active_model.as_deref(),
-                                info.model.as_deref(),
-                                info.alias.as_deref(),
-                            )
-                        });
-                        let effective_eviction = model_override
-                            .and_then(|entry| entry.eviction_mode)
-                            .unwrap_or(live_config.eviction.mode);
-                        let effective_bpt = model_override
-                            .and_then(|entry| entry.bytes_per_token)
-                            .unwrap_or(live_config.admission.bytes_per_token);
-
-                        let needs_ready = !ready_before
-                            || changed
-                            || went_backwards
-                            || blind_restart
-                            || down_polls > 0
-                            || force_restart
-                            || active_model_changed
-                            || pending_probe.is_some();
-
-                        if needs_ready {
-                            let capabilities = server.capabilities().await;
-                            let boundaries = if incremental
-                                && capabilities.tokenize
-                                && capabilities.apply_template
-                            {
-                                Boundaries::learn(&server)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .map(Arc::new)
-                            } else {
-                                None
-                            };
-                            let namespace = namespace(&info);
-                            let loaded = if effective_eviction == EvictionMode::Swap {
-                                match &store {
-                                    Some(store)
-                                        if indexed.as_deref() != Some(namespace.as_str())
-                                            || force_restart
-                                            || changed =>
-                                    {
-                                        let (store, wanted) = (store.clone(), namespace.clone());
-                                        let loaded = tokio::task::spawn_blocking(move || {
-                                            store.load(&wanted)
-                                        })
-                                        .await
-                                        .ok();
-                                        if loaded.is_some() {
-                                            indexed = Some(namespace.clone());
-                                        }
-                                        loaded
-                                    }
-                                    _ => None,
-                                }
-                            } else {
-                                indexed = None;
-                                None
-                            };
-                            measurer.send_modify(|measurer| {
-                                measurer.set_capabilities(capabilities);
-                                measurer.set_namespace(namespace);
-                                measurer.set_boundaries(boundaries);
-                                measurer.set_bytes_per_token(effective_bpt);
-                            });
-                            let (ack_tx, ack_rx) = if pending_probe.is_some() {
-                                let (tx, rx) = oneshot::channel();
-                                (Some(tx), Some(rx))
-                            } else {
-                                (None, None)
-                            };
-                            handle.upstream(
-                                backend,
-                                Upstream::Ready(Box::new(Ready {
-                                    info: info.clone(),
-                                    capabilities,
-                                    slots,
-                                    restarted: force_restart
-                                        || (ready_before
-                                            && (changed || went_backwards || blind_restart)),
-                                    loaded,
-                                    active_model: active_model.clone(),
-                                    ack: ack_tx,
-                                })),
-                            );
-                            if let Some(ack_rx) = ack_rx {
-                                let _ = ack_rx.await;
-                            }
-                            if let Some(probe) = pending_probe.take() {
-                                let _ = probe.reply.send(true);
-                            }
-                        } else {
-                            handle.upstream(backend, Upstream::Alive);
-                        }
-                        ready_before = true;
-                        last_info = Some(info);
-                        last_active_model = active_model;
-                        // A restart seen once is not seen again on the next poll.
-                        if task.is_some() || forgot {
-                            last_task = task;
-                        }
-                        down_polls = 0;
+                match self.server.info().await {
+                    Ok(info) => {
+                        self.handle_ready(&mut tracker, info, &mut pending_probe)
+                            .await;
                     }
                     Err(_) => state = Health::Down,
                 }
             }
             if state != Health::Ready {
-                down_polls = down_polls.saturating_add(1);
-                if down_polls == 1 && ready_before {
-                    handle.upstream(backend, Upstream::Down);
+                tracker.down_polls = tracker.down_polls.saturating_add(1);
+                if tracker.down_polls == 1 && tracker.ready_before {
+                    self.handle.upstream(self.backend, Upstream::Down);
                 }
                 if let Some(probe) = pending_probe.take() {
                     let _ = probe.reply.send(false);
                 }
             }
-            health.send_replace(state);
+            self.health.send_replace(state);
 
             // Wait for either the periodic health interval or an immediate
             // Switcher probe trigger.
             pending_probe = tokio::select! {
                 biased;
-                req = probe_rx.recv() => req,
-                () = tokio::time::sleep(interval) => None,
+                req = self.probe_rx.recv() => req,
+                () = tokio::time::sleep(self.interval) => None,
             };
         }
+    }
+
+    async fn poll_health(&self, pending_probe: &mut Option<ProbeRequest>) -> Health {
+        let mut state = self.server.health().await;
+        if pending_probe.is_some() && state != Health::Ready {
+            // After an explicit switch, poll briskly until the newly started
+            // backend reports ready or the caller's sync timeout drops `reply`.
+            while state != Health::Ready {
+                if pending_probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.reply.is_closed())
+                {
+                    *pending_probe = None;
+                    break;
+                }
+                self.health.send_replace(state);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                state = self.server.health().await;
+            }
+        }
+        state
+    }
+
+    async fn handle_ready(
+        &self,
+        tracker: &mut WatcherState,
+        mut info: ServerInfo,
+        pending_probe: &mut Option<ProbeRequest>,
+    ) {
+        let force_restart = pending_probe
+            .as_ref()
+            .is_some_and(|probe| probe.force_restart);
+        // The weights come from a second, best-effort request: a poll where it
+        // failed is not a different server, ONLY when the server identity
+        // (model, alias, build) is unchanged and we have not observed downtime
+        // or a swap.
+        if info.weights.is_none()
+            && tracker.down_polls == 0
+            && !force_restart
+            && let Some(last) = &tracker.last_info
+            && last.model == info.model
+            && last.alias == info.alias
+            && last.build == info.build
+        {
+            info.weights = last.weights.clone();
+        }
+        let slots = self.server.slots().await.unwrap_or_default();
+        let task = slots
+            .iter()
+            .filter_map(|view| view.task.filter(|task| *task >= 0))
+            .max();
+        // Task ids only grow during a server's life, and a slot keeps its last
+        // one; after a restart every slot starts over with none, even with the
+        // same flags and model.
+        let went_backwards =
+            matches!((tracker.last_task, task), (Some(before), Some(now)) if now < before);
+        let forgot = tracker.last_task.is_some() && task.is_none() && !slots.is_empty();
+        let blind_restart = (slots.is_empty() && tracker.down_polls >= 2) || forgot;
+        let changed = tracker.last_info.as_ref() != Some(&info);
+
+        let live_config = self.config.borrow().clone();
+        // If a periodic poll (not a Switcher-driven probe) sees the backend's
+        // model change externally, reconcile the cached switcher identity so
+        // requests don't stay stale.
+        if pending_probe.is_none()
+            && tracker.ready_before
+            && changed
+            && let Some(switcher_cfg) = &live_config.switcher
+        {
+            self.reconcile_external(switcher_cfg, &info);
+        }
+
+        let active_model = pending_probe
+            .as_ref()
+            .and_then(|probe| probe.active_model.clone())
+            .or_else(|| self.switcher_state.active_model());
+        let active_model_changed = active_model != tracker.last_active_model;
+
+        let model_override = live_config.switcher.as_ref().and_then(|switcher| {
+            switcher.resolve_for_backend(
+                active_model.as_deref(),
+                info.model.as_deref(),
+                info.alias.as_deref(),
+            )
+        });
+        let effective_eviction = model_override
+            .and_then(|entry| entry.eviction_mode)
+            .unwrap_or(live_config.eviction.mode);
+        let effective_bpt = model_override
+            .and_then(|entry| entry.bytes_per_token)
+            .unwrap_or(live_config.admission.bytes_per_token);
+
+        let needs_ready = !tracker.ready_before
+            || changed
+            || went_backwards
+            || blind_restart
+            || tracker.down_polls > 0
+            || force_restart
+            || active_model_changed
+            || pending_probe.is_some();
+
+        if needs_ready {
+            let capabilities = self.server.capabilities().await;
+            let boundaries = self.learn_boundaries(capabilities).await;
+            let ns = namespace(&info);
+            let loaded = self
+                .load_snapshots(
+                    &mut tracker.indexed,
+                    effective_eviction,
+                    &ns,
+                    force_restart || changed,
+                )
+                .await;
+            self.measurer.send_modify(|measurer| {
+                measurer.set_capabilities(capabilities);
+                measurer.set_namespace(ns);
+                measurer.set_boundaries(boundaries);
+                measurer.set_bytes_per_token(effective_bpt);
+            });
+            let (ack_tx, ack_rx) = if pending_probe.is_some() {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            self.handle.upstream(
+                self.backend,
+                Upstream::Ready(Box::new(Ready {
+                    info: info.clone(),
+                    capabilities,
+                    slots,
+                    restarted: force_restart
+                        || (tracker.ready_before && (changed || went_backwards || blind_restart)),
+                    loaded,
+                    active_model: active_model.clone(),
+                    ack: ack_tx,
+                })),
+            );
+            if let Some(ack_rx) = ack_rx {
+                let _ = ack_rx.await;
+            }
+            if let Some(probe) = pending_probe.take() {
+                let _ = probe.reply.send(true);
+            }
+        } else {
+            self.handle.upstream(self.backend, Upstream::Alive);
+        }
+
+        tracker.ready_before = true;
+        tracker.last_info = Some(info);
+        tracker.last_active_model = active_model;
+        // A restart seen once is not seen again on the next poll.
+        if task.is_some() || forgot {
+            tracker.last_task = task;
+        }
+        tracker.down_polls = 0;
+    }
+
+    fn reconcile_external(&self, switcher_cfg: &crate::config::SwitcherConfig, info: &ServerInfo) {
+        let mut reported = Vec::new();
+        for raw in [info.alias.as_deref(), info.model.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            reported.push(raw.to_owned());
+            reported.extend(reported_names(raw));
+        }
+        let live_id = info.alias.clone().or_else(|| info.model.clone());
+        self.switcher_state
+            .reconcile_external(switcher_cfg, &reported, live_id);
+    }
+
+    async fn learn_boundaries(&self, capabilities: Capabilities) -> Option<Arc<Boundaries>> {
+        if self.incremental && capabilities.tokenize && capabilities.apply_template {
+            Boundaries::learn(&self.server)
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::new)
+        } else {
+            None
+        }
+    }
+
+    async fn load_snapshots(
+        &self,
+        indexed: &mut Option<String>,
+        effective_eviction: EvictionMode,
+        ns: &str,
+        reload: bool,
+    ) -> Option<Loaded> {
+        if effective_eviction != EvictionMode::Swap {
+            *indexed = None;
+            return None;
+        }
+        let store = self.store.as_ref()?;
+        if indexed.as_deref() == Some(ns) && !reload {
+            return None;
+        }
+        let (store, wanted) = (store.clone(), ns.to_owned());
+        let loaded = tokio::task::spawn_blocking(move || store.load(&wanted))
+            .await
+            .ok();
+        if loaded.is_some() {
+            *indexed = Some(ns.to_owned());
+        }
+        loaded
     }
 }
 
